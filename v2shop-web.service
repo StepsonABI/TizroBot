@@ -9,6 +9,7 @@ User=v2shop
 Group=v2shop
 WorkingDirectory=/opt/v2shop
 EnvironmentFile=/etc/v2shop/v2shop.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 LANG=C.UTF-8
 ExecStart=/usr/bin/python3 /opt/v2shop/webpanel.py
 Restart=always
 RestartSec=5
@@ -17,9 +18,9 @@ LimitNOFILE=65536
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
-PrivateDevices=true
 CapabilityBoundingSet=
 ReadWritePaths=/var/lib/v2shop
 

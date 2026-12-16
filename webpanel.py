@@ -10,8 +10,11 @@ Security model:
   or binds 0.0.0.0 for direct IP:port access when it is not.
 - HttpOnly + SameSite=Strict session cookie (absolute + idle expiry),
   per-session CSRF token on every POST (logout and restore included),
-  proxy-aware login/public rate limiting, security headers, no external
-  assets on admin pages.
+  proxy-aware login/public rate limiting (in-flight PBKDF2 attempts count
+  too, so a parallel burst cannot outrun the fail limit), security
+  headers with a per-response CSP nonce (admin confirm dialogs are
+  data-confirm forms bound by that one script; inline handlers would be
+  blocked by the CSP), no external assets on admin pages.
 - Backup download is a consistent SQLite copy (panel session cookies are
   stripped). Restore validates the upload (size, SQLite header,
   integrity, required schema, no triggers/views) and imports only known
@@ -24,6 +27,7 @@ import collections
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import math
 import os
@@ -58,13 +62,18 @@ SESSION_IDLE_TTL = 2 * 3600
 SESSIONS = {}          # token -> {"csrf", "expires", "last_seen"}
 LOGIN_FAILS = {}       # ip -> [timestamps]; "__global__" caps distributed tries
 PUBLIC_HITS = {}       # (bucket, ip) -> [timestamps]
+# PBKDF2 verifications in flight (login + restore password). Counting only
+# completed failures lets a parallel burst guess far past the fail limit
+# (and burn CPU) before any failure is recorded.
+PASSWORD_INFLIGHT = {}  # ip -> count; "__global__" caps total CPU burn
+_LAST_PRUNE = [0.0]     # throttles O(n) rate-limit dict pruning
 LOCK = threading.Lock()
 ZARINPAL_LOCK = threading.Lock()  # serializes callbacks so delivery is idempotent
 BROADCAST = {"running": False, "sent": 0, "failed": 0, "total": 0,
              "cancel": False, "audience": "", "started_at": 0, "finished_at": 0}
 STARTED_AT = int(time.time())
 TEHRAN = timezone(timedelta(hours=3, minutes=30))  # Iran: fixed +03:30
-MAX_FORM_BYTES = 200_000
+MAX_FORM_BYTES = 256_000  # manual-stock add: 100 lines x 2000 chars + overhead
 # install.sh's nginx site caps bodies at 10m; larger DBs need that raised.
 MAX_RESTORE_BYTES = 25 * 1024 * 1024
 LOG_RING = collections.deque(maxlen=300)
@@ -84,22 +93,51 @@ def hash_password(password, iterations=600_000):
     return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
 
 
-def verify_password(password, stored):
+def valid_password_hash(stored):
+    """True if WEBPANEL_PASSWORD_HASH is a well-formed hash we can verify."""
     try:
-        if not password or len(password) > 256:
-            return False
-        scheme, iterations, salt_hex, digest_hex = stored.split("$")
-        iterations = int(iterations)
-        if scheme != "pbkdf2_sha256" or not 1_000 <= iterations <= 2_000_000:
-            return False
-        if not (16 <= len(bytes.fromhex(salt_hex)) <= 64
-                and len(bytes.fromhex(digest_hex)) == 32):
-            return False
-        digest = hashlib.pbkdf2_hmac(
-            "sha256", password.encode(), bytes.fromhex(salt_hex), iterations)
-        return hmac.compare_digest(digest.hex(), digest_hex)
+        scheme, iterations, salt_hex, digest_hex = (stored or "").split("$")
+        return (scheme == "pbkdf2_sha256"
+                and 1_000 <= int(iterations) <= 2_000_000
+                and 16 <= len(bytes.fromhex(salt_hex)) <= 64
+                and len(bytes.fromhex(digest_hex)) == 32)
     except Exception:
         return False
+
+
+def verify_password(password, stored):
+    try:
+        if not password or len(password) > 256 \
+                or not valid_password_hash(stored):
+            return False
+        _scheme, iterations, salt_hex, digest_hex = stored.split("$")
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), bytes.fromhex(salt_hex),
+            int(iterations))
+        return hmac.compare_digest(digest.hex(), digest_hex.lower())
+    except Exception:
+        return False
+
+
+def password_inflight_acquire(ip):
+    """Reserve a PBKDF2 slot; False when too many verifications run at once."""
+    with LOCK:
+        if PASSWORD_INFLIGHT.get(ip, 0) >= 3 \
+                or PASSWORD_INFLIGHT.get("__global__", 0) >= 8:
+            return False
+        PASSWORD_INFLIGHT[ip] = PASSWORD_INFLIGHT.get(ip, 0) + 1
+        PASSWORD_INFLIGHT["__global__"] = \
+            PASSWORD_INFLIGHT.get("__global__", 0) + 1
+        return True
+
+
+def password_inflight_release(ip):
+    with LOCK:
+        for key in (ip, "__global__"):
+            if PASSWORD_INFLIGHT.get(key, 0) <= 1:
+                PASSWORD_INFLIGHT.pop(key, None)
+            else:
+                PASSWORD_INFLIGHT[key] -= 1
 
 
 # ------------------------------------------------------------------- helpers
@@ -249,6 +287,20 @@ NAV = [("/", "📊 داشبورد"), ("/customers", "👥 مشتری‌ها"), (
        ("/settings", "⚙️ تنظیمات"), ("/system", "🩺 سلامت و بکاپ")]
 
 
+# Inline onsubmit="return confirm(...)" handlers are blocked by the admin
+# CSP (default-src 'none'), which silently skipped every delete/broadcast/
+# restore confirmation. Forms carry data-confirm instead and this single
+# nonce-authorized script binds them; respond() fills in the nonce.
+CSP_NONCE_PLACEHOLDER = "__V2SHOP_CSP_NONCE__"
+CONFIRM_SCRIPT = f"""<script nonce="{CSP_NONCE_PLACEHOLDER}">
+document.querySelectorAll("form[data-confirm]").forEach(function (f) {{
+  f.addEventListener("submit", function (e) {{
+    if (!confirm(f.dataset.confirm)) e.preventDefault();
+  }});
+}});
+</script>"""
+
+
 def page(title, body, path="/", flash="", error=False, session=None):
     nav = "".join(
         f'<a href="{href}" class="{"on" if href == path else ""}">{label}</a>'
@@ -257,15 +309,30 @@ def page(title, body, path="/", flash="", error=False, session=None):
     logout_csrf = csrf_input(session) if session else ""
     return f"""<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
 <title>{esc(title)} | V2Shop</title><style>{CSS}</style></head><body>
 <div class="layout"><aside><h1>🛡 V2Shop</h1>{nav}
 <form method="post" action="/logout" style="margin-top:18px">{logout_csrf}
 <button class="gray" style="width:100%">🚪 خروج</button></form></aside>
-<main>{flash_html}<h2>{esc(title)}</h2>{body}</main></div></body></html>"""
+<main>{flash_html}<h2>{esc(title)}</h2>{body}</main></div>
+{CONFIRM_SCRIPT}</body></html>"""
 
 
 def csrf_input(session):
     return f'<input type="hidden" name="csrf" value="{esc(session["csrf"])}">'
+
+
+def any_panel_configured(conn):
+    """True if delivery could work: any active panel, or the legacy one.
+
+    Checking only the default panel warned even when every plan was pinned
+    to a healthy non-default panel (and stayed silent in the reverse case
+    is impossible to fully judge here, so this is a floor, not a proof).
+    """
+    panels = [p for p in bot.list_panels(conn) if p["active"]]
+    if not panels:
+        return bot.Panel(conn).configured
+    return any(bot.Panel(conn, p["id"]).configured for p in panels)
 
 
 # --------------------------------------------------------------------- pages
@@ -297,6 +364,8 @@ def dashboard(conn):
             "SELECT COUNT(*) FROM orders WHERE status='delivered' AND COALESCE(suspended,0)=1")),
         ("انقضا تا ۳ روز", q(
             "SELECT COUNT(*) FROM orders WHERE status='delivered' "
+            "AND COALESCE(kind,'purchase') NOT IN ('wallet_charge','renewal') "
+            "AND COALESCE(suspended,0)=0 "
             "AND expires_at>? AND expires_at<=?", now, now + 3 * 86400)),
         ("منتظر تأیید", q("SELECT COUNT(*) FROM orders WHERE status IN ('pending_approval','approved')")),
         ("موجودی کیف‌پول‌ها", money(q("SELECT COALESCE(SUM(balance),0) FROM users"))),
@@ -308,7 +377,7 @@ def dashboard(conn):
     cards = "".join(f'<div class="card"><span>{label}</span><b>{value}</b></div>'
                     for label, value in stats)
     warnings = ""
-    if not bot.Panel(conn).configured:
+    if not any_panel_configured(conn):
         warnings += ('<div class="warn">⚠️ پنل سنایی کامل تنظیم نشده؛ تحویل سفارش '
                      'واقعی ناموفق می‌شود. از «🖥 پنل‌ها» بررسی کنید.</div>')
     if bot.get_setting(conn, "maintenance") == "1":
@@ -369,7 +438,7 @@ def service_actions_html(session, order, back):
 <input name="days" type="number" placeholder="± روز" title="روز اضافه/کم">
 <button>اعمال حجم/روز</button></form>
 <form method="post" action="/service/delete" class="inline"
-onsubmit="return confirm('این سرویس از پنل و فروشگاه حذف شود؟')">{csrf}
+data-confirm="این سرویس از پنل و فروشگاه حذف شود؟">{csrf}
 <input type="hidden" name="id" value="{order['id']}">
 <input type="hidden" name="back" value="{esc(back)}">
 <button class="red">🗑 حذف سرویس</button></form></div>"""
@@ -389,8 +458,11 @@ def customers_page(conn, query):
     elif only == "reseller":
         where.append("COALESCE(u.is_reseller,0)=1")
     elif only == "active":
+        # Wallet charges are 'delivered' with no expiry; they are not services.
         where.append("EXISTS(SELECT 1 FROM orders o WHERE o.telegram_id=u.telegram_id "
-                     "AND o.status='delivered' AND (o.expires_at IS NULL OR o.expires_at>?))")
+                     "AND o.status='delivered' "
+                     "AND COALESCE(o.kind,'purchase') NOT IN ('wallet_charge','renewal') "
+                     "AND (o.expires_at IS NULL OR o.expires_at>?))")
         args.append(int(time.time()))
     clause = ("WHERE " + " AND ".join(where) + " ") if where else ""
     total = conn.execute(f"SELECT COUNT(*) FROM users u {clause}", args).fetchone()[0]
@@ -452,7 +524,7 @@ def customer_page(conn, session, query):
     return f"""
 <div class="panel"><p><b>{esc(user['first_name'] or '')}</b>
 {('@' + esc(user['username'])) if user['username'] else ''} — آی‌دی {uid}<br>
-<span class="muted">موجودی: {money(user['balance'])} تومان | امتیاز: {row_get(user, 'points') or 0} |
+<span class="muted">موجودی: {money(user['balance'])} تومان | امتیاز: {esc(row_get(user, 'points') or 0)} |
 نماینده: {'بله' if row_get(user, 'is_reseller') else 'نه'} |
 تست رایگان: {'استفاده کرده' if row_get(user, 'trial_used') else 'استفاده نکرده'} |
 عضویت: {fa_date(user['created_at'])}</span></p>
@@ -490,7 +562,7 @@ def customer_page(conn, session, query):
 <details><summary>🗑 حذف مشتری</summary>
 <p class="muted">فقط وقتی سرویس فعال/سفارش در انتظاری ندارد. سابقه فروش (مبلغ‌ها) بدون آی‌دی مشتری می‌ماند.</p>
 <form method="post" action="/customer/delete"
-onsubmit="return confirm('مشتری حذف شود؟')">{csrf}
+data-confirm="مشتری حذف شود؟">{csrf}
 <input type="hidden" name="id" value="{uid}">
 <label>برای تأیید، آی‌دی مشتری را بنویسید</label>
 <input name="confirm_id" required dir="ltr" style="max-width:220px">
@@ -535,8 +607,8 @@ def orders_page(conn, session, query):
                         f'<input type="hidden" name="id" value="{r["id"]}">'
                         f'<button class="green">✅ تأیید و تحویل</button></form> '
                         f'<form method="post" action="/order/reject" class="inline" '
-                        f'onsubmit="return confirm(\'سفارش رد شود؟ اگر آنلاین پرداخت شده، '
-                        f'بازگشت پول خودکار نیست.\')">{csrf}'
+                        f'data-confirm="سفارش رد شود؟ اگر آنلاین پرداخت شده، '
+                        f'بازگشت پول خودکار نیست.">{csrf}'
                         f'<input type="hidden" name="id" value="{r["id"]}">'
                         f'<button class="red">❌ رد</button></form> ')
         if row_get(r, "receipt_file_id"):
@@ -545,7 +617,7 @@ def orders_page(conn, session, query):
                         f'<button class="gray">🧾 رسید به تلگرام ادمین</button></form> ')
         if r["status"] != "deleted":
             actions += (f'<form method="post" action="/order/delete" class="inline" '
-                        f'onsubmit="return confirm(\'سفارش حذف شود؟ سرویس تحویل‌شده از پنل هم حذف می‌شود.\')">{csrf}'
+                        f'data-confirm="سفارش حذف شود؟ سرویس تحویل‌شده از پنل هم حذف می‌شود.">{csrf}'
                         f'<input type="hidden" name="id" value="{r["id"]}">'
                         f'<button class="gray">حذف</button></form>')
         actions += service_actions_html(session, r, "/orders")
@@ -609,7 +681,7 @@ def plans_page(conn, session):
 placeholder="اینباند خاص" style="width:110px;margin-top:4px"></td>
 <td><button>ذخیره</button></form>
 <form method="post" action="/plan/delete" class="inline"
-onsubmit="return confirm('پلن حذف شود؟')">{csrf}
+data-confirm="پلن حذف شود؟">{csrf}
 <input type="hidden" name="id" value="{esc(plan['id'])}">
 <button class="red">حذف</button></form>
 <details><summary>انبار دستی</summary>
@@ -618,7 +690,7 @@ onsubmit="return confirm('پلن حذف شود؟')">{csrf}
 <textarea name="configs" rows="3" placeholder="هر خط یک کانفیگ دستی"></textarea>
 <button>افزودن به انبار</button></form>
 <form method="post" action="/plan/stock-clear" class="inline"
-onsubmit="return confirm('کانفیگ‌های استفاده‌نشده این پلن پاک شود؟')">{csrf}
+data-confirm="کانفیگ‌های استفاده‌نشده این پلن پاک شود؟">{csrf}
 <input type="hidden" name="id" value="{esc(plan['id'])}">
 <button class="gray">پاک‌کردن انبار استفاده‌نشده</button></form></details></td></tr>"""
     return f"""<div class="panel"><table><tr><th>شناسه</th><th>عنوان</th><th>گیگ</th>
@@ -648,7 +720,7 @@ def panels_page(conn, session):
         is_default = p["id"] == default_id
         rows += f"""<tr><td>#{p['id']}{' ⭐' if is_default else ''}</td><td>{esc(p['name'])}</td>
 <td dir="ltr">{esc(p['url'])}</td><td dir="ltr">{esc(p['username'])}</td>
-<td>{p['inbound_id'] or '—'}{(' +' + esc(p['extra_inbounds'])) if p['extra_inbounds'] else ''}</td>
+<td>{esc(p['inbound_id'] or '—')}{(' +' + esc(p['extra_inbounds'])) if p['extra_inbounds'] else ''}</td>
 <td>{active_services} فعال / {delivered} تحویل</td>
 <td>{'✅ فعال' if p['active'] else '⏸ غیرفعال'}{' ⭐ پیش‌فرض' if is_default else ''}</td>
 <td><form method="post" action="/panel/test" class="inline">{csrf}
@@ -661,7 +733,7 @@ def panels_page(conn, session):
 <input type="hidden" name="id" value="{p['id']}">
 <button>پیش‌فرض کن</button></form>
 <form method="post" action="/panel/delete" class="inline"
-onsubmit="return confirm('پنل حذف شود؟')">{csrf}
+data-confirm="پنل حذف شود؟">{csrf}
 <input type="hidden" name="id" value="{p['id']}">
 <button class="red">حذف</button></form>
 <details><summary>✏️ ویرایش پنل</summary>
@@ -704,19 +776,20 @@ def codes_page(conn, session):
         out = ""
         for r in rows:
             raw_value = r["percent"] if kind == "discount" else r["amount"]
-            value = raw_value if kind == "discount" else money(raw_value)
+            value = esc(raw_value) if kind == "discount" else money(raw_value)
             out += f"""<tr><td dir="ltr">{esc(r['code'])}</td><td>{value} {value_label}</td>
-<td>{r['used'] or 0}/{r['max_uses'] or '∞'}</td><td>{'✅' if r['active'] else '⏸'}</td>
+<td>{esc(r['used'] or 0)}/{esc(r['max_uses'] or '∞')}</td><td>{'✅' if r['active'] else '⏸'}</td>
 <td><form method="post" action="/code/toggle" class="inline">{csrf}
 <input type="hidden" name="kind" value="{kind}">
 <input type="hidden" name="code" value="{esc(r['code'])}">
 <button class="gray">{'غیرفعال' if r['active'] else 'فعال'}</button></form>
-<form method="post" action="/code/reset" class="inline">{csrf}
+<form method="post" action="/code/reset" class="inline"
+data-confirm="شمارنده استفاده این کد صفر شود؟">{csrf}
 <input type="hidden" name="kind" value="{kind}">
 <input type="hidden" name="code" value="{esc(r['code'])}">
 <button class="gray">ریست استفاده</button></form>
 <form method="post" action="/code/delete" class="inline"
-onsubmit="return confirm('کد حذف شود؟')">{csrf}
+data-confirm="کد حذف شود؟">{csrf}
 <input type="hidden" name="kind" value="{kind}">
 <input type="hidden" name="code" value="{esc(r['code'])}">
 <button class="red">حذف</button></form>
@@ -791,7 +864,7 @@ def tickets_page(conn, session, query=None):
 <input type="hidden" name="id" value="{r['id']}">
 <button class="gray">{close_label}</button></form>
 <form method="post" action="/ticket/delete" class="inline"
-onsubmit="return confirm('تیکت حذف شود؟')">{csrf}
+data-confirm="تیکت حذف شود؟">{csrf}
 <input type="hidden" name="id" value="{r['id']}">
 <button class="red">حذف</button></form></td></tr>"""
     options = "".join(
@@ -809,10 +882,14 @@ onsubmit="return confirm('تیکت حذف شود؟')">{csrf}
 BROADCAST_AUDIENCES = {
     "all": ("همه مشتری‌ها (به‌جز بن‌شده‌ها)",
             "SELECT telegram_id FROM users WHERE COALESCE(banned,0)=0"),
+    # Wallet charges are 'delivered' with NULL expiry; without the kind
+    # filter every wallet top-up counted as an active service forever.
     "active": ("دارای سرویس فعال",
                "SELECT DISTINCT u.telegram_id FROM users u JOIN orders o "
                "ON o.telegram_id=u.telegram_id WHERE COALESCE(u.banned,0)=0 "
-               "AND o.status='delivered' AND (o.expires_at IS NULL OR o.expires_at>?)"),
+               "AND o.status='delivered' "
+               "AND COALESCE(o.kind,'purchase') NOT IN ('wallet_charge','renewal') "
+               "AND (o.expires_at IS NULL OR o.expires_at>?)"),
     "reseller": ("فقط نماینده‌ها",
                  "SELECT telegram_id FROM users WHERE COALESCE(banned,0)=0 "
                  "AND COALESCE(is_reseller,0)=1"),
@@ -820,6 +897,8 @@ BROADCAST_AUDIENCES = {
                    "SELECT telegram_id FROM users u WHERE COALESCE(banned,0)=0 "
                    "AND NOT EXISTS(SELECT 1 FROM orders o "
                    "WHERE o.telegram_id=u.telegram_id AND o.status='delivered' "
+                   "AND COALESCE(o.kind,'purchase') "
+                   "NOT IN ('wallet_charge','renewal') "
                    "AND (o.expires_at IS NULL OR o.expires_at>?))"),
 }
 
@@ -831,6 +910,15 @@ def broadcast_ids(conn, audience):
     sql = label_sql[1]
     args = (int(time.time()),) if "?" in sql else ()
     return [r[0] for r in conn.execute(sql, args)]
+
+
+def broadcast_count(conn, audience):
+    label_sql = BROADCAST_AUDIENCES.get(audience)
+    if not label_sql:
+        raise ValueError("گیرنده‌های پیام همگانی معتبر نیست.")
+    sql = label_sql[1]
+    args = (int(time.time()),) if "?" in sql else ()
+    return conn.execute(f"SELECT COUNT(*) FROM ({sql})", args).fetchone()[0]
 
 
 def broadcast_page(conn, session):
@@ -851,11 +939,11 @@ def broadcast_page(conn, session):
                   f'پایان: {fa_date(state["finished_at"])}</div>')
     options = ""
     for key, (label, _sql) in BROADCAST_AUDIENCES.items():
-        count = len(broadcast_ids(conn, key))
+        count = broadcast_count(conn, key)
         options += f'<option value="{key}">{label} ({count} نفر)</option>'
     return f"""{status}<div class="panel">
 <form method="post" action="/broadcast/send"
-onsubmit="return confirm('پیام برای گیرنده‌های انتخاب‌شده فرستاده شود؟')">{csrf}
+data-confirm="پیام برای گیرنده‌های انتخاب‌شده فرستاده شود؟">{csrf}
 <label>گیرنده‌ها</label><select name="audience">{options}</select>
 <label>متن پیام</label><textarea name="text" rows="6" maxlength="3500" required></textarea>
 <p><button class="green">📣 ارسال همگانی</button></p></form>
@@ -963,7 +1051,7 @@ def settings_page(conn, session):
 <form method="post" action="/settings/report-test" class="inline">{csrf}
 <button>🧪 ارسال گزارش تستی</button></form>
 <form method="post" action="/settings/report-disconnect" class="inline"
-onsubmit="return confirm('اتصال گروه گزارش قطع شود؟')">{csrf}
+data-confirm="اتصال گروه گزارش قطع شود؟">{csrf}
 <button class="red">🔌 قطع اتصال گروه</button></form>"""
     return f"""<div class="panel"><form method="post" action="/settings/save">
 {csrf}<input type="hidden" name="_toggles" value="1"><div class="grid2">{fields}</div>
@@ -1019,8 +1107,11 @@ def system_page(conn, session):
             f'<button>🧪 تست اتصال</button></form></td></tr>')
     if not panels:
         configured = bot.Panel(conn).configured
-        panel_rows = (f"<tr><td>پنل تکی (تنظیمات قدیمی)</td><td colspan=2>"
-                      f"{'✅ کامل' if configured else '❌ ناقص'}</td><td></td></tr>")
+        down = bot.get_state(conn, "panel_down", "0") == "1"
+        panel_rows = (f"<tr><td>پنل تکی (تنظیمات قدیمی)</td>"
+                      f"<td>{'✅ کامل' if configured else '❌ ناقص'}</td>"
+                      f"<td>{'🚨 آخرین بررسی: قطع' if down else '✅ قطعی ثبت نشده'}</td>"
+                      f"<td></td></tr>")
     with LOCK:
         sessions = len(SESSIONS)
         broadcast = dict(BROADCAST)
@@ -1061,7 +1152,7 @@ def system_page(conn, session):
 فقط فایل <code>.db</code> بکاپ همین فروشگاه (حداکثر {MAX_RESTORE_BYTES // 1024 // 1024} مگابایت) پذیرفته می‌شود؛
 فایل نامعتبر/دستکاری‌شده رد می‌شود و چیزی تغییر نمی‌کند.</div>
 <form method="post" action="/system/restore" enctype="multipart/form-data"
-onsubmit="return confirm('داده‌های فعلی با این بکاپ جایگزین شود؟')">{csrf}
+data-confirm="داده‌های فعلی با این بکاپ جایگزین شود؟">{csrf}
 <label>فایل بکاپ (.db)</label>
 <input name="backup" type="file" accept=".db,.sqlite,.sqlite3" required>
 <label>رمز وب‌پنل (برای تأیید)</label>
@@ -1085,13 +1176,28 @@ def _valid_username(value):
     return value if re.fullmatch(r"[A-Za-z0-9_]{5,64}", value or "") else ""
 
 
+RESERVED_PLAN_IDS = ("trial", "manual", "wallet")
+
+
 def public_plans_payload(conn):
     plans = []
     for plan in sorted(bot.get_plans(conn).values(),
                        key=lambda p: (p.get("price") or 0, str(p.get("id")))):
+        if len(plans) >= 500:  # bound the public payload / render cost
+            break
+        plan_id = str(plan.get("id") or "")
+        # Buying falls back to a t.me ?start=buy_<id> deep link whenever
+        # sendData is unavailable (inline-button launch), and Telegram
+        # start params only allow [A-Za-z0-9_-] (max 64 chars). A plan
+        # whose id cannot survive that link would show but never sell.
+        if plan_id in RESERVED_PLAN_IDS \
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", plan_id):
+            continue
         category = str(plan.get("category") or "")
         if any(hidden in category for hidden in HIDDEN_PLAN_CATEGORIES):
             continue
+        if not bot.plan_panel_available(conn, plan):
+            continue  # pinned to a deleted/inactive panel: bot refuses it
         try:
             gb = float(plan.get("gb"))
             days = int(plan.get("days"))
@@ -1101,12 +1207,13 @@ def public_plans_payload(conn):
         if not math.isfinite(gb) or gb <= 0 or days <= 0 or price < 0:
             continue
         plans.append({
-            "id": str(plan["id"]), "title": str(plan.get("title") or plan["id"]),
+            "id": plan_id,
+            "title": str(plan.get("title") or plan_id)[:200],
             "gb": int(gb) if gb == int(gb) else gb, "days": days,
-            "price": price, "category": category,
+            "price": price, "category": category[:100],
         })
     return {
-        "shop_name": bot.get_setting(conn, "shop_name") or "V2Shop",
+        "shop_name": str(bot.get_setting(conn, "shop_name") or "V2Shop")[:200],
         "maintenance": bot.get_setting(conn, "maintenance") == "1",
         "trial_enabled": bool(bot.setting_on(conn, "trial_enabled")),
         "wallet_enabled": bool(bot.setting_on(conn, "wallet_enabled")),
@@ -1161,7 +1268,7 @@ font-weight:bold}
 <div id="plans"><div class="empty">در حال بارگذاری پلن‌ها…</div></div>
 <div class="sub" id="links" style="margin-top:18px"></div>
 </div>
-<script>
+<script nonce="__V2SHOP_CSP_NONCE__">
 const CONFIG = __CONFIG_JSON__;
 let botUsername = CONFIG.bot_username || "";
 const tg = (window.Telegram && window.Telegram.WebApp) || null;
@@ -1179,7 +1286,13 @@ function go(payload, data) {
   if (botUsername) {
     location.href = "https://t.me/" + encodeURIComponent(botUsername) +
       "?start=" + encodeURIComponent(payload);
+    return;
   }
+  // No sendData and no bot username configured: say so instead of
+  // leaving a dead button.
+  const msg = "یوزرنیم ربات در تنظیمات فروشگاه ثبت نشده؛ این دکمه فعلاً کار نمی‌کند.";
+  if (tg && tg.showAlert) { try { tg.showAlert(msg); return; } catch (e) {} }
+  alert(msg);
 }
 document.querySelectorAll(".quick button").forEach(function (btn) {
   btn.addEventListener("click", function () {
@@ -1245,8 +1358,12 @@ def app_page(conn):
     payload = public_plans_payload(conn)
     config = {"shop_name": payload["shop_name"],
               "bot_username": payload["bot_username"]}
-    return (APP_HTML.replace("__SHOP_NAME__", esc(payload["shop_name"]))
-            .replace("__CONFIG_JSON__", safe_json_for_html(config)))
+    values = {"__SHOP_NAME__": esc(payload["shop_name"]),
+              "__CONFIG_JSON__": safe_json_for_html(config)}
+    # Single pass: a shop name containing a placeholder literal must not
+    # be re-substituted (it could corrupt the inline CONFIG script).
+    return re.sub(r"__SHOP_NAME__|__CONFIG_JSON__",
+                  lambda match: values[match.group(0)], APP_HTML)
 
 
 def simple_page(title, body):
@@ -1289,10 +1406,10 @@ def zarinpal_verify(merchant_id, amount, authority):
         headers={"Content-Type": "application/json", "Accept": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
-            return json.loads(response.read().decode("utf-8", "replace"))
+            return json.loads(response.read(65_536).decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         try:
-            return json.loads(exc.read().decode("utf-8", "replace"))
+            return json.loads(exc.read(65_536).decode("utf-8", "replace"))
         except Exception:
             return {"data": {"code": 0}}
     except Exception:
@@ -1337,11 +1454,17 @@ def zarinpal_callback(conn, query):
     merchant_id = (bot.get_setting(conn, "zarinpal_merchant_id") or "").strip()
     if not merchant_id:
         return 200, failure("درگاه پرداخت تنظیم نشده است؛ با پشتیبانی در تماس باشید.")
-    if not order["amount"] or int(order["amount"]) <= 0:
+    try:
+        amount = int(order["amount"])
+    except (TypeError, ValueError):
+        amount = 0
+    if amount <= 0:
         log_event("error", f"zarinpal order #{order['id']} has non-positive amount")
         return 200, failure("مبلغ این سفارش معتبر نیست؛ با پشتیبانی در تماس باشید.")
-    result = zarinpal_verify(merchant_id, order["amount"], authority)
-    data = (result or {}).get("data") or {}
+    result = zarinpal_verify(merchant_id, amount, authority)
+    data = result.get("data") if isinstance(result, dict) else None
+    if not isinstance(data, dict):
+        data = {}
     try:
         code = int(data.get("code") or 0)
     except (TypeError, ValueError):
@@ -1349,7 +1472,7 @@ def zarinpal_callback(conn, query):
     if code not in (100, 101):
         return 200, failure("تأیید پرداخت از طرف درگاه انجام نشد؛ اگر مبلغی کم "
                             "شده، معمولاً ظرف ۷۲ ساعت برمی‌گردد.")
-    ref_id = str(data.get("ref_id") or "")
+    ref_id = str(data.get("ref_id") or "")[:64]
     # Store the reference and move checkout/awaiting orders into the state
     # approve_order accepts, before delivering.
     conn.execute(
@@ -1380,6 +1503,15 @@ def approve_order(conn, order_id):
     order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
     if not order or order["status"] not in ("pending_approval", "approved"):
         raise ValueError("این سفارش قبلاً بررسی شده است.")
+    # Corrupt/restored rows must not mint a service for nobody or at a
+    # negative price; a 0 amount is a legitimate free plan.
+    try:
+        amount = int(order["amount"])
+        telegram_id = int(order["telegram_id"])
+    except (TypeError, ValueError):
+        raise ValueError("اطلاعات این سفارش معتبر نیست.")
+    if amount < 0 or telegram_id <= 0:
+        raise ValueError("اطلاعات این سفارش معتبر نیست.")
     now = int(time.time())
     if order["kind"] == "wallet_charge":
         if not order["amount"] or int(order["amount"]) <= 0:
@@ -1405,6 +1537,13 @@ def approve_order(conn, order_id):
     plan = bot.get_plans(conn).get(order["plan_id"])
     if not plan:
         raise ValueError("پلن این سفارش پیدا نشد؛ اول پلن را دوباره بسازید یا سفارش را رد کنید.")
+    try:
+        plan_gb, plan_days = float(plan["gb"]), int(plan["days"])
+    except (TypeError, ValueError):
+        plan_gb, plan_days = 0, -1
+    # days=0 is a legitimate volume top-up (renewal); gb must be positive.
+    if not math.isfinite(plan_gb) or plan_gb <= 0 or plan_days < 0:
+        raise ValueError("حجم/مدت پلن این سفارش معتبر نیست؛ اول پلن را اصلاح کنید.")
     stock = conn.execute("SELECT COUNT(*) FROM manual_stock WHERE plan_id=? AND used=0",
                          (order["plan_id"],)).fetchone()[0]
     if stock < (order["quantity"] or 1) \
@@ -1443,10 +1582,13 @@ def suspend_service(conn, order_id):
     panel = _panel_for_service(conn, order)
     if panel is not None:
         panel.set_enabled(order["client_email"], suspended)  # toggle
+    # No updated_at bump: sales stats read it as the delivery date.
+    # The predicate normalizes legacy values (suspended=2 counts as on);
+    # matching only 0/1 would flip the panel then fail the DB update.
     cur = conn.execute(
-        "UPDATE orders SET suspended=?, updated_at=? WHERE id=? "
-        "AND COALESCE(suspended,0)=?",
-        (0 if suspended else 1, int(time.time()), order_id, 1 if suspended else 0))
+        "UPDATE orders SET suspended=? WHERE id=? "
+        "AND (COALESCE(suspended,0)!=0)=?",
+        (0 if suspended else 1, order_id, 1 if suspended else 0))
     if not cur.rowcount:
         conn.rollback()
         raise ValueError("وضعیت سرویس هم‌زمان تغییر کرده؛ صفحه را تازه کنید.")
@@ -1458,13 +1600,17 @@ def delete_service(conn, order_id):
     order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
     if not order or order["status"] == "deleted":
         raise ValueError("این سفارش پیدا نشد.")
+    if order["status"] == "delivering":
+        # The bot is mid-delivery; deleting now would be overwritten by
+        # its final status update and orphan the panel client.
+        raise ValueError("این سفارش در حال تحویل است؛ چند لحظه بعد دوباره تلاش کنید.")
     if row_get(order, "client_email") and order["status"] == "delivered":
         panel = _panel_for_service(conn, order)
         if panel is not None and not panel.delete_client(order["client_email"]):
             raise ValueError("پنل حذف سرویس را تأیید نکرد؛ سفارش حذف نشد.")
     cur = conn.execute(
-        "UPDATE orders SET status='deleted', suspended=0, updated_at=? "
-        "WHERE id=? AND status!='deleted'", (int(time.time()), order_id))
+        "UPDATE orders SET status='deleted', suspended=0 "
+        "WHERE id=? AND status NOT IN ('deleted','delivering')", (order_id,))
     if not cur.rowcount:
         conn.rollback()
         raise ValueError("این سفارش قبلاً حذف شده است.")
@@ -1484,21 +1630,25 @@ def adjust_service(conn, order_id, gb_delta, days_delta):
         raise ValueError("تغییر حجم فقط برای سرویسی ممکن است که روی پنل ساخته شده "
                          "(این سرویس دستی است)؛ تغییر روز ممکن است.")
     now = int(time.time())
-    expires = row_get(order, "expires_at") or now
-    if days_delta > 0:
-        new_expires = max(expires, now) + days_delta * 86400
-    elif days_delta < 0:
-        new_expires = expires + days_delta * 86400
-    else:
+    expires = row_get(order, "expires_at")
+    if days_delta == 0:
+        # Volume-only adjust must keep an unlimited (NULL) expiry unlimited;
+        # substituting "now" here used to kill such a service on the spot.
         new_expires = expires
+    elif days_delta > 0:
+        new_expires = max(expires or now, now) + days_delta * 86400
+    else:
+        new_expires = (expires or now) + days_delta * 86400
     if panel is not None:
-        panel.extend_client(order["client_email"], gb_delta, new_expires,
+        # 3x-ui expiryTime=0 means unlimited.
+        panel.extend_client(order["client_email"], gb_delta,
+                            new_expires or 0,
                             enable=not row_get(order, "suspended"))
         if row_get(order, "suspended"):
             panel.set_enabled(order["client_email"], False)
     conn.execute(
-        "UPDATE orders SET expires_at=?, warned=0, warned_vol=0, updated_at=? WHERE id=?",
-        (new_expires, now, order_id))
+        "UPDATE orders SET expires_at=?, warned=0, warned_vol=0 WHERE id=?",
+        (new_expires, order_id))
     conn.commit()
     parts = []
     if gb_delta:
@@ -1511,6 +1661,8 @@ def adjust_service(conn, order_id, gb_delta, days_delta):
 def create_manual_service(conn, uid, gb, days, name):
     if not conn.execute("SELECT 1 FROM users WHERE telegram_id=?", (uid,)).fetchone():
         raise ValueError("مشتری پیدا نشد.")
+    if not bot.Panel(conn).configured:
+        raise ValueError("پنل سنایی تنظیم نشده؛ سرویس دستی ساخته نشد.")
     now = int(time.time())
     cur = conn.execute(
         "INSERT INTO orders(telegram_id,plan_id,amount,status,kind,service_name,"
@@ -1518,11 +1670,6 @@ def create_manual_service(conn, uid, gb, days, name):
         (uid, name or None, now, now))
     conn.commit()
     order = conn.execute("SELECT * FROM orders WHERE id=?", (cur.lastrowid,)).fetchone()
-    if not bot.Panel(conn).configured:
-        conn.execute("UPDATE orders SET status='cancelled', updated_at=? WHERE id=?",
-                     (now, order["id"]))
-        conn.commit()
-        raise ValueError("پنل سنایی تنظیم نشده؛ سرویس دستی ساخته نشد.")
     try:
         bot.deliver(conn, order, {"gb": gb, "days": days, "title": "سرویس دستی"})
     except Exception:
@@ -1536,8 +1683,9 @@ def create_manual_service(conn, uid, gb, days, name):
 
 
 def run_broadcast(text, audience="all"):
-    conn = bot.db()
+    conn = None
     try:
+        conn = bot.db()
         ids = broadcast_ids(conn, audience)
         with LOCK:
             BROADCAST.update(total=len(ids))
@@ -1561,7 +1709,8 @@ def run_broadcast(text, audience="all"):
             state = dict(BROADCAST)
         log_event("info", f"broadcast done sent={state['sent']} "
                           f"failed={state['failed']} total={state['total']}")
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 # ------------------------------------------------------------ backup/restore
 RESTORE_TABLES = ("users", "orders", "settings", "state", "plans", "panels",
@@ -1620,12 +1769,67 @@ def _validate_restore_db(path):
         for table in RESTORE_TABLES:
             if table in tables:
                 total_rows += src.execute(
-                    f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    f"SELECT COUNT(*) FROM {_qident(table)}").fetchone()[0]
         if total_rows > 5_000_000:
             raise ValueError("بکاپ بیش از حد بزرگ است.")
+        order_cols = {r[1] for r in src.execute("PRAGMA table_info(orders)")}
+        if "payment_authority" in order_cols:
+            # One authority must map to one order; duplicates would let a
+            # callback deliver whichever row happens to sort last.
+            dup = src.execute(
+                "SELECT COUNT(*) FROM (SELECT payment_authority FROM orders "
+                "WHERE payment_authority IS NOT NULL AND payment_authority!='' "
+                "GROUP BY payment_authority HAVING COUNT(*)>1)").fetchone()[0]
+            if dup:
+                raise ValueError("بکاپ معتبر نیست: شناسه پرداخت تکراری دارد.")
         return tables
     finally:
         src.close()
+
+
+def _qident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _restore_value(value, decl_type, table, column):
+    """Reject values SQLite type affinity would smuggle past the schema.
+
+    A crafted backup can store TEXT in an INTEGER column (or BLOBs /
+    infinities anywhere); imported as-is those crash the bot or break
+    out of admin HTML. Numeric strings are coerced, the rest rejected
+    (the import transaction rolls back, so nothing changes).
+    """
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        raise ValueError(f"بکاپ معتبر نیست: مقدار باینری در {table}.{column}.")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"بکاپ معتبر نیست: عدد نامعتبر در {table}.{column}.")
+    decl = (decl_type or "").upper()
+    if "INT" in decl:
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value == int(value) \
+                and abs(value) < 2**63:
+            return int(value)
+        text = str(value).strip()
+        if re.fullmatch(r"[+-]?\d{1,19}", text):
+            number = int(text)
+            if -(2**63) <= number < 2**63:
+                return number
+        raise ValueError(f"بکاپ معتبر نیست: مقدار غیرعددی در {table}.{column}.")
+    if any(token in decl for token in ("REAL", "FLOA", "DOUB", "NUMERIC",
+                                       "DECIMAL")):
+        if isinstance(value, (int, float)):
+            return value
+        try:
+            number = float(str(value).strip())
+        except ValueError:
+            number = math.nan
+        if math.isfinite(number):
+            return number
+        raise ValueError(f"بکاپ معتبر نیست: مقدار غیرعددی در {table}.{column}.")
+    return value
 
 
 def restore_backup(conn, data):
@@ -1646,16 +1850,17 @@ def restore_backup(conn, data):
         tables = _validate_restore_db(upload)
         db_path = Path(bot.DB_PATH)
         stamp = datetime.fromtimestamp(time.time(), TEHRAN).strftime("%Y%m%d-%H%M%S")
-        pre_path = db_path.with_name(f"{db_path.name}.pre-restore-{stamp}")
+        # Unique name (two restores in one second must not overwrite the
+        # first pre-restore copy) created 0600 from the start: it holds
+        # panel passwords, so no world-readable window.
+        pre_path = db_path.with_name(
+            f"{db_path.name}.pre-restore-{stamp}-{secrets.token_hex(3)}")
+        os.close(os.open(pre_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
         pre = sqlite3.connect(pre_path)
         try:
             conn.backup(pre)
         finally:
             pre.close()
-        try:
-            os.chmod(pre_path, 0o600)
-        except OSError:
-            pass
         try:
             live_offset = int(bot.get_state(conn, "offset", "0") or 0)
         except (TypeError, ValueError):
@@ -1667,27 +1872,33 @@ def restore_backup(conn, data):
             conn.execute("BEGIN IMMEDIATE")
             try:
                 for table in RESTORE_TABLES:
-                    live_cols = [r[1] for r in
-                                 conn.execute(f"PRAGMA table_info({table})")]
+                    live_info = conn.execute(
+                        f"PRAGMA table_info({_qident(table)})").fetchall()
+                    live_cols = [r[1] for r in live_info]
+                    live_types = {r[1]: r[2] for r in live_info}
                     if not live_cols:
                         continue
                     if table not in tables and table not in RESTORE_REQUIRED:
                         continue  # older backup: keep live optional data
-                    conn.execute(f"DELETE FROM {table}")
+                    conn.execute(f"DELETE FROM {_qident(table)}")
                     if table not in tables or table in ("admin_state", "menu_state"):
                         continue  # transient UI state is cleared, not restored
-                    src_cols = [r[1] for r in
-                                src.execute(f"PRAGMA table_info({table})")]
+                    src_cols = [r[1] for r in src.execute(
+                        f"PRAGMA table_info({_qident(table)})")]
                     cols = [c for c in live_cols if c in src_cols]
                     if not cols:
                         continue
                     placeholders = ",".join("?" * len(cols))
-                    sql = (f"INSERT INTO {table}({','.join(cols)}) "
+                    col_sql = ",".join(_qident(c) for c in cols)
+                    sql = (f"INSERT INTO {_qident(table)}({col_sql}) "
                            f"VALUES({placeholders})")
                     batch = []
                     for row in src.execute(
-                            f"SELECT {','.join(cols)} FROM {table}"):
-                        batch.append(tuple(row))
+                            f"SELECT {col_sql} FROM {_qident(table)}"):
+                        batch.append(tuple(
+                            _restore_value(value, live_types[column],
+                                           table, column)
+                            for column, value in zip(cols, row)))
                         if len(batch) >= 1000:
                             conn.executemany(sql, batch)
                             batch = []
@@ -1742,7 +1953,10 @@ def parse_multipart(body, content_type):
     if not boundary or len(boundary) > 200:
         raise ValueError("فرم آپلود معتبر نیست.")
     fields, files = {}, {}
-    for part in body.split(b"--" + boundary):
+    parts = body.split(b"--" + boundary)
+    if len(parts) > 32:  # the real form has 3 parts; bound the parse work
+        raise ValueError("فرم آپلود معتبر نیست.")
+    for part in parts:
         if part in (b"", b"--", b"--\r\n", b"\r\n"):
             continue
         if part.startswith(b"\r\n"):
@@ -1783,18 +1997,30 @@ class Handler(BaseHTTPRequestHandler):
         spoof it to evade the login rate limit, and behind nginx the
         limit is per-client instead of locking out everyone at once."""
         remote = self.client_address[0] if self.client_address else ""
-        if remote in ("127.0.0.1", "::1"):
+        if self._from_loopback(remote):
             real = (self.headers.get("X-Real-IP") or "").strip()
-            if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", real or ""):
-                return real
+            try:
+                # Canonical form, so equivalent spellings of one address
+                # (0:0::1 vs ::1) share a rate-limit bucket.
+                return str(ipaddress.ip_address(real))
+            except ValueError:
+                pass
         return remote or "unknown"
+
+    @staticmethod
+    def _from_loopback(remote):
+        try:
+            return ipaddress.ip_address(remote).is_loopback
+        except ValueError:
+            return False
 
     def is_https(self):
         if os.environ.get("WEBPANEL_COOKIE_SECURE") == "1":
             return True
         remote = self.client_address[0] if self.client_address else ""
-        return remote in ("127.0.0.1", "::1") and \
-            (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+        proto = (self.headers.get("X-Forwarded-Proto") or "") \
+            .split(",")[0].strip().lower()
+        return self._from_loopback(remote) and proto == "https"
 
     def respond(self, body, status=200, headers=None,
                 content_type="text/html; charset=utf-8"):
@@ -1812,11 +2038,24 @@ class Handler(BaseHTTPRequestHandler):
             "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             "Content-Security-Policy": (
                 "default-src 'none'; style-src 'unsafe-inline'; "
+                f"script-src 'nonce-{CSP_NONCE_PLACEHOLDER}'; img-src data:; "
                 "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
         }
         if self.is_https():
             all_headers["Strict-Transport-Security"] = "max-age=31536000"
         all_headers.update(headers or {})
+        # Fill the per-response CSP nonce into the page and its header.
+        # Only for HTML: a backup download must never be rewritten.
+        if content_type.startswith("text/html") and \
+                CSP_NONCE_PLACEHOLDER.encode() in data:
+            nonce = secrets.token_urlsafe(18)
+            data = data.replace(CSP_NONCE_PLACEHOLDER.encode(),
+                                nonce.encode())
+            all_headers = {
+                key: (value.replace(CSP_NONCE_PLACEHOLDER, nonce)
+                      if isinstance(value, str) else value)
+                for key, value in all_headers.items()}
+            all_headers["Content-Length"] = str(len(data))
         for key, value in all_headers.items():
             if value is not None:
                 self.send_header(key, value)
@@ -1824,13 +2063,14 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "command", "") != "HEAD":
             self.wfile.write(data)
 
-    def redirect(self, location, flash="", error=False):
-        if not location.startswith("/") or location.startswith("//"):
+    def redirect(self, location, flash="", error=False, headers=None):
+        if not location.startswith("/") or location.startswith(("//", "/\\")) \
+                or any(ord(ch) < 0x20 or ch == " " for ch in location):
             location = "/"
         if flash:
             location += ("&" if "?" in location else "?") + urllib.parse.urlencode(
                 {"flash": str(flash)[:500], **({"err": "1"} if error else {})})
-        self.respond("", 303, {"Location": location})
+        self.respond("", 303, {"Location": location, **(headers or {})})
 
     def back_url(self, form=None):
         """Safe same-site return path from a form field or the Referer."""
@@ -1840,11 +2080,19 @@ class Handler(BaseHTTPRequestHandler):
             parsed = urllib.parse.urlparse(candidate)
             if parsed.netloc and parsed.netloc != self.headers.get("Host"):
                 continue
-            if parsed.path.startswith("/") and not parsed.path.startswith("//"):
+            # "/\evil.com" is an open redirect (browsers treat \ as /);
+            # controls/space would break or split the Location header.
+            if parsed.path.startswith("/") \
+                    and not parsed.path.startswith(("//", "/\\")) \
+                    and "\\" not in parsed.path \
+                    and not any(ord(ch) <= 0x20 for ch in parsed.path):
                 keep = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query)
                         if k not in ("flash", "err")]
                 qs = urllib.parse.urlencode(keep)
-                return parsed.path + (f"?{qs}" if qs else "")
+                # Quote non-ASCII so send_header's latin-1 encoding holds.
+                path = urllib.parse.quote(
+                    parsed.path, safe="/%:@!$&'()*+,;=~-._")
+                return path + (f"?{qs}" if qs else "")
         return "/"
 
     def session(self):
@@ -1857,8 +2105,10 @@ class Handler(BaseHTTPRequestHandler):
             return None, None
         now = time.time()
         with LOCK:
-            # Prune expired sessions so the dict cannot grow unbounded.
-            for token in [t for t, d in SESSIONS.items() if d["expires"] <= now]:
+            # Prune expired/idle sessions so the dict cannot grow unbounded.
+            for token in [t for t, d in SESSIONS.items()
+                          if d["expires"] <= now
+                          or now - d.get("last_seen", now) > SESSION_IDLE_TTL]:
                 SESSIONS.pop(token, None)
             data = SESSIONS.get(morsel.value)
             if data and data["expires"] > now \
@@ -1882,25 +2132,35 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("درخواست ناقص رسید.")
         return body
 
-    def form(self):
+    def form(self, limit=MAX_FORM_BYTES):
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip()
         if content_type and content_type != "application/x-www-form-urlencoded":
             raise ValueError("فرم معتبر نیست.")
-        raw = self.read_body(MAX_FORM_BYTES).decode("utf-8", "replace")
-        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+        raw = self.read_body(limit).decode("utf-8", "replace")
+        # keep_blank_values: without it, clearing a settings field (crypto
+        # address, card, merchant, base URL...) silently kept the old value.
+        parsed = urllib.parse.parse_qs(raw, keep_blank_values=True,
+                                       max_num_fields=200)
+        return {k: v[0] for k, v in parsed.items()}
 
     def rate_limited(self, bucket, limit, window=60):
         key = (bucket, self.client_ip())
         now = time.time()
         with LOCK:
             hits = [t for t in PUBLIC_HITS.get(key, []) if now - t < window]
+            if len(hits) >= limit:
+                # Do not record over-limit hits: the list (and the O(n)
+                # prune above) would grow with the attack itself.
+                PUBLIC_HITS[key] = hits
+                return True
             hits.append(now)
             PUBLIC_HITS[key] = hits
-            if len(PUBLIC_HITS) > 10_000:  # bound memory under IP churn
+            if len(PUBLIC_HITS) > 10_000 and now - _LAST_PRUNE[0] > 10:
+                _LAST_PRUNE[0] = now
                 for old in [k for k, v in PUBLIC_HITS.items()
-                            if not v or now - v[-1] >= window]:
+                            if not v or now - v[-1] >= 900]:
                     PUBLIC_HITS.pop(old, None)
-        return len(hits) > limit
+        return False
 
     @staticmethod
     def csrf_ok(form, session):
@@ -1974,7 +2234,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
     def login_page(self, flash="", error=False):
-        if not PASSWORD_HASH:
+        if not valid_password_hash(PASSWORD_HASH):
             body = ("<p>⚠️ رمز وب‌پنل تنظیم نشده است. روی سرور اجرا کنید:<br>"
                     "<code>python3 webpanel.py --hash-password</code><br>"
                     "و خروجی را در <code>WEBPANEL_PASSWORD_HASH</code> بگذارید.</p>")
@@ -2009,6 +2269,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return self.respond('{"ok":false}', 503,
                                     content_type="application/json")
+        # /app itself was unlimited while every hit opens the DB (bot.db()
+        # runs migrations + a commit), a cheap lock-contention lever.
+        if path == "/app" and self.rate_limited("app", 120):
+            return self.respond(simple_page(
+                "تلاش زیاد", "<p>کمی بعد دوباره تلاش کنید.</p>"), 429)
         if path == "/app/api/plans" and self.rate_limited("app_api", 240):
             return self.respond(json.dumps({"error": "rate_limited"}), 429,
                                 content_type="application/json; charset=utf-8")
@@ -2037,7 +2302,7 @@ class Handler(BaseHTTPRequestHandler):
                 "X-Frame-Options": None,
                 "Content-Security-Policy": (
                     "default-src 'none'; style-src 'unsafe-inline'; "
-                    "script-src 'unsafe-inline' https://telegram.org; "
+                    "script-src 'nonce-__V2SHOP_CSP_NONCE__' https://telegram.org; "
                     "connect-src 'self'; img-src data:; base-uri 'none'; "
                     "form-action 'none'; frame-ancestors https://web.telegram.org "
                     "https://*.telegram.org"),
@@ -2072,9 +2337,14 @@ class Handler(BaseHTTPRequestHandler):
             if not session:
                 return self.redirect("/login")
             return self.do_restore(token, session)
-        form = self.form()
         if path == "/login":
-            return self.do_login(form)
+            # Reject limited IPs before reading/parsing the body, and cap
+            # the login form far below the general form limit.
+            if self.login_limited(self.client_ip()):
+                return self.redirect("/login", "تلاش زیاد؛ ۱۵ دقیقه صبر کنید.",
+                                     error=True)
+            return self.do_login(self.form(limit=4096))
+        form = self.form()
         if not session:
             return self.redirect("/login")
         if not self.csrf_ok(form, session):
@@ -2129,14 +2399,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(
                 page("خطا", "<p>توکن امنیتی نامعتبر است؛ صفحه را تازه کنید.</p>",
                      session=session), 403)
+        ip = self.client_ip()
         with LOCK:
             recent_fails = [t for t in PUBLIC_HITS.get(
-                ("restore_fail", self.client_ip()), [])
-                if time.time() - t < 900]
-        if len(recent_fails) >= 10:
+                ("restore_fail", ip), []) if time.time() - t < 900]
+            inflight = PASSWORD_INFLIGHT.get(ip, 0)
+        if len(recent_fails) + inflight >= 10:
             return self.redirect("/system", "تلاش زیاد؛ ۱۵ دقیقه صبر کنید.",
                                  error=True)
-        if not verify_password(form.get("password", ""), PASSWORD_HASH):
+        if not password_inflight_acquire(ip):
+            return self.redirect("/system", "تلاش زیاد؛ کمی صبر کنید.",
+                                 error=True)
+        try:
+            password_ok = verify_password(form.get("password", ""),
+                                          PASSWORD_HASH)
+        finally:
+            password_inflight_release(ip)
+        if not password_ok:
             self.rate_limited("restore_fail", 10, window=900)
             log_event("warn", f"restore password rejected from {self.client_ip()}")
             return self.redirect("/system", "رمز وب‌پنل اشتباه است؛ بازگردانی انجام نشد.",
@@ -2154,35 +2433,57 @@ class Handler(BaseHTTPRequestHandler):
             return self.redirect("/system", f"بازگردانی انجام نشد: {exc}", error=True)
         finally:
             conn.close()
-        with LOCK:  # other sessions may belong to the pre-restore shop
-            for other in [t for t in SESSIONS if t != token]:
-                SESSIONS.pop(other, None)
+        # Rotate this session too: the shop's data just changed wholesale,
+        # so pre-restore tokens/CSRF values should not survive it.
+        new_token = secrets.token_urlsafe(32)
+        now = time.time()
+        with LOCK:
+            SESSIONS.clear()
+            SESSIONS[new_token] = {"csrf": secrets.token_urlsafe(24),
+                                   "expires": now + SESSION_TTL,
+                                   "last_seen": now}
         log_event("info", f"backup restored by {self.client_ip()} "
                           f"(pre-restore copy: {pre_name})")
+        secure = "; Secure" if self.is_https() else ""
         return self.redirect(
             "/system",
-            f"بکاپ بازگردانی شد ✅ بکاپ وضعیت قبلی: {pre_name}")
+            f"بکاپ بازگردانی شد ✅ بکاپ وضعیت قبلی: {pre_name}",
+            headers={"Set-Cookie": (
+                f"v2shop_session={new_token}; Path=/; "
+                f"Max-Age={SESSION_TTL}; HttpOnly; SameSite=Strict{secure}")})
 
-    def do_login(self, form):
-        ip = self.client_ip()
+    @staticmethod
+    def login_limited(ip):
         now = time.time()
         with LOCK:
             for key in (ip, "__global__"):
                 LOGIN_FAILS[key] = [t for t in LOGIN_FAILS.get(key, [])
                                     if now - t < 900]
-            if len(LOGIN_FAILS) > 10_000:
-                for old in [k for k, v in LOGIN_FAILS.items() if not v]:
+            if len(LOGIN_FAILS) > 10_000 and now - _LAST_PRUNE[0] > 10:
+                _LAST_PRUNE[0] = now
+                for old in [k for k, v in LOGIN_FAILS.items()
+                            if not [t for t in v if now - t < 900]]:
                     LOGIN_FAILS.pop(old, None)
-            limited = len(LOGIN_FAILS[ip]) >= 10 or \
-                len(LOGIN_FAILS["__global__"]) >= 100
-        if limited:
+            return len(LOGIN_FAILS.get(ip, [])) >= 10 or \
+                len(LOGIN_FAILS.get("__global__", [])) >= 100
+
+    def do_login(self, form):
+        ip = self.client_ip()
+        now = time.time()
+        if self.login_limited(ip):
             log_event("warn", f"login rate-limited for {ip}")
             return self.redirect("/login", "تلاش زیاد؛ ۱۵ دقیقه صبر کنید.", error=True)
-        username_ok = hmac.compare_digest(
-            form.get("username", "").strip().encode(), USERNAME.encode())
-        # Always run PBKDF2 (even for a wrong username) to avoid a timing oracle.
-        password_ok = bool(PASSWORD_HASH) and verify_password(
-            form.get("password", ""), PASSWORD_HASH)
+        if not password_inflight_acquire(ip):
+            log_event("warn", f"login concurrency-limited for {ip}")
+            return self.redirect("/login", "تلاش زیاد؛ کمی صبر کنید.", error=True)
+        try:
+            username_ok = hmac.compare_digest(
+                form.get("username", "").strip().encode(), USERNAME.encode())
+            # Always run PBKDF2 (even for a wrong username): no timing oracle.
+            password_ok = verify_password(form.get("password", ""),
+                                          PASSWORD_HASH)
+        finally:
+            password_inflight_release(ip)
         if not username_ok or not password_ok:
             with LOCK:
                 LOGIN_FAILS.setdefault(ip, []).append(now)
@@ -2229,15 +2530,20 @@ class Handler(BaseHTTPRequestHandler):
             return "به‌روز شد ✅", f"/customer?id={uid}"
         if path in ("/customer/ban", "/customer/reseller", "/customer/trial-reset"):
             uid = form_id(form)
-            column = {"ban": "banned", "reseller": "is_reseller"}.get(
-                path.rsplit("-", 1)[-1] if "trial" not in path else "", "")
+            if path == "/customer/ban" and bot.is_admin(uid):
+                raise ValueError("ادمین ربات را نمی‌شود بن کرد.")
+            column = {"/customer/ban": "banned",
+                      "/customer/reseller": "is_reseller"}.get(path, "")
             if path == "/customer/trial-reset":
                 cur = conn.execute(
                     "UPDATE users SET trial_used=0 WHERE telegram_id=?", (uid,))
                 message = "تست رایگان ریست شد 🎁"
             else:
+                # CASE normalizes legacy values (banned=2 must unban to 0,
+                # not oscillate 2 -> -1 -> 2 under 1-COALESCE(col,0)).
                 cur = conn.execute(
-                    f"UPDATE users SET {column}=1-COALESCE({column},0) "
+                    f"UPDATE users SET {column}=CASE "
+                    f"WHEN COALESCE({column},0)=0 THEN 1 ELSE 0 END "
                     "WHERE telegram_id=?", (uid,))
                 message = "وضعیت مشتری تغییر کرد ✅"
             if not cur.rowcount:
@@ -2264,6 +2570,8 @@ class Handler(BaseHTTPRequestHandler):
                 f"/customer?id={uid}"
         if path == "/customer/delete":
             uid = form_id(form)
+            if bot.is_admin(uid):
+                raise ValueError("ادمین ربات را نمی‌شود حذف کرد.")
             if norm_num(form.get("confirm_id")) != str(uid):
                 raise ValueError("برای حذف، آی‌دی مشتری را درست بنویسید.")
             if not conn.execute("SELECT 1 FROM users WHERE telegram_id=?",
@@ -2281,6 +2589,13 @@ class Handler(BaseHTTPRequestHandler):
             conn.execute("DELETE FROM tickets WHERE telegram_id=?", (uid,))
             conn.execute("DELETE FROM admin_state WHERE telegram_id=?", (uid,))
             conn.execute("DELETE FROM menu_state WHERE telegram_id=?", (uid,))
+            conn.execute("DELETE FROM state WHERE key IN (?,?)",
+                         (f"reseller_req:{uid}", f"glass_kb_cleared:{uid}"))
+            conn.execute("UPDATE users SET referred_by=NULL WHERE referred_by=?",
+                         (uid,))
+            conn.execute("UPDATE orders SET gift_to=NULL WHERE gift_to=?", (uid,))
+            conn.execute(
+                "UPDATE discounts SET owner_id=NULL WHERE owner_id=?", (uid,))
             conn.execute("UPDATE orders SET telegram_id=0 WHERE telegram_id=?", (uid,))
             conn.execute("DELETE FROM users WHERE telegram_id=?", (uid,))
             conn.commit()
@@ -2334,6 +2649,9 @@ class Handler(BaseHTTPRequestHandler):
             plan_id = (form.get("id") or "").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", plan_id):
                 raise ValueError("شناسه پلن باید انگلیسی/عدد و حداکثر ۴۰ حرف باشد.")
+            if plan_id in RESERVED_PLAN_IDS:
+                # trial/manual/wallet are internal order plan_ids in the bot.
+                raise ValueError("این شناسه برای سیستم رزرو شده؛ شناسه دیگری انتخاب کنید.")
             title = (form.get("title") or "").strip()
             if not title or len(title) > 80:
                 raise ValueError("عنوان پلن معتبر نیست.")
@@ -2395,8 +2713,10 @@ class Handler(BaseHTTPRequestHandler):
                      (form.get("configs") or "").splitlines() if line.strip()]
             if not lines or len(lines) > 100 or any(len(x) > 2000 for x in lines):
                 raise ValueError("کانفیگ‌ها معتبر نیستند (۱ تا ۱۰۰ خط).")
+            # Dedupe against used stock too: re-adding a config that was
+            # already delivered would sell the same config to two customers.
             existing = {r[0] for r in conn.execute(
-                "SELECT config FROM manual_stock WHERE plan_id=? AND used=0",
+                "SELECT config FROM manual_stock WHERE plan_id=?",
                 (plan_id,))}
             fresh = [x for x in dict.fromkeys(lines) if x not in existing]
             conn.executemany(
@@ -2451,7 +2771,8 @@ class Handler(BaseHTTPRequestHandler):
                     f"پورت {inbound.get('port', '')})"), "/panels"
         if path == "/panel/toggle":
             cur = conn.execute(
-                "UPDATE panels SET active=1-COALESCE(active,1) WHERE id=?",
+                "UPDATE panels SET active=CASE WHEN COALESCE(active,0)=0 "
+                "THEN 1 ELSE 0 END WHERE id=?",
                 (form_id(form),))
             if not cur.rowcount:
                 conn.rollback()
@@ -2475,9 +2796,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("پنل پیدا نشد.")
             plans = conn.execute(
                 "SELECT COUNT(*) FROM plans WHERE panel_id=?", (panel_id,)).fetchone()[0]
+            # Legacy services have panel_id=0 and belong to the effective
+            # default panel; deleting it would strand them on whatever
+            # panel becomes default next. Only rows with a panel client
+            # count (wallet charges are 'delivered' too, with no client).
+            effective = bot.default_panel_id(conn)
+            if not effective:
+                row = conn.execute(
+                    "SELECT id FROM panels WHERE active=1 ORDER BY id LIMIT 1"
+                ).fetchone()
+                effective = row[0] if row else 0
+            legacy = " OR panel_id=0" if panel_id == effective else ""
             services = conn.execute(
-                "SELECT COUNT(*) FROM orders WHERE panel_id=? AND status='delivered'",
-                (panel_id,)).fetchone()[0]
+                "SELECT COUNT(*) FROM orders WHERE status='delivered' "
+                "AND client_email IS NOT NULL AND client_email!='' "
+                f"AND (panel_id=?{legacy})", (panel_id,)).fetchone()[0]
             if plans or services:
                 raise ValueError(
                     f"این پنل {plans} پلن و {services} سرویس تحویل‌شده دارد؛ "
@@ -2497,7 +2830,12 @@ class Handler(BaseHTTPRequestHandler):
             table = "discounts" if kind == "discount" else "gift_codes"
             code = (form.get("code") or "").strip().upper()
             if path == "/code/add" and not code:
-                code = "V2" + secrets.token_hex(4).upper()
+                for _attempt in range(10):  # retry on the rare collision
+                    code = "V2" + secrets.token_hex(4).upper()
+                    if not conn.execute(
+                            f"SELECT 1 FROM {table} WHERE code=?",
+                            (code,)).fetchone():
+                        break
             if not re.fullmatch(r"[A-Z0-9_-]{3,40}", code or ""):
                 raise ValueError("کد باید انگلیسی/عدد و ۳ تا ۴۰ حرف باشد.")
             if path in ("/code/add", "/code/edit"):
@@ -2527,7 +2865,9 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 return message, "/codes"
             if path == "/code/toggle":
-                sql = f"UPDATE {table} SET active=1-COALESCE(active,1) WHERE code=?"
+                sql = (f"UPDATE {table} SET active=CASE "
+                       "WHEN COALESCE(active,0)=0 THEN 1 ELSE 0 END "
+                       "WHERE code=?")
             elif path == "/code/reset":
                 sql = f"UPDATE {table} SET used=0 WHERE code=?"
             else:
@@ -2599,8 +2939,14 @@ class Handler(BaseHTTPRequestHandler):
         # ---------------------------------------------------------- settings
         if path == "/settings/save":
             values = self._settings_form_values(form)
+            # One transaction: bot.set_setting commits per key, so a crash
+            # mid-save would leave a half-applied settings mix.
             for key, value in values.items():
-                bot.set_setting(conn, key, value)
+                conn.execute(
+                    "INSERT INTO settings(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, value))
+            conn.commit()
             return "تنظیمات ذخیره شد ✅", "/settings"
         if path == "/settings/report-test":
             if not bot.get_setting(conn, "report_chat_id"):
@@ -2608,11 +2954,34 @@ class Handler(BaseHTTPRequestHandler):
             bot.report_event(
                 conn, "🧪 گزارش تستی V2Shop — اتصال گروه گزارش سالم است ✅",
                 category="daily")
-            return "گزارش تستی به تاپیک «📊 گزارش روزانه» فرستاده شد ✅", "/settings"
+            # report_event swallows Telegram failures, so do not claim
+            # delivery; tell the admin where to look.
+            return ("گزارش تستی ارسال شد؛ تاپیک «📊 گزارش روزانه» گروه را "
+                    "بررسی کنید ✅", "/settings")
         if path == "/settings/report-disconnect":
             bot.clear_report_group(conn)
             return "اتصال گروه گزارش قطع شد 🔌", "/settings"
         raise ValueError("عملیات نامعتبر.")
+
+    @staticmethod
+    def _url_ok(value, parsed):
+        """http/https URL with a real host/port and no embedded secrets.
+
+        Userinfo in a stored URL leaks into customer-facing links
+        (sub_base, public_base_url) and breaks panel path joining when a
+        query/fragment is present; an out-of-range port only fails later.
+        """
+        if any(ord(ch) <= 0x20 for ch in value):
+            return False
+        if parsed.scheme not in ("http", "https") or not parsed.hostname \
+                or parsed.username or parsed.password \
+                or parsed.query or parsed.fragment:
+            return False
+        try:
+            parsed.port
+        except ValueError:
+            return False
+        return True
 
     @staticmethod
     def _panel_form_values(form, conn):
@@ -2622,11 +2991,12 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(url)
         if not name or len(name) > 60:
             raise ValueError("نام پنل معتبر نیست.")
-        if parsed.scheme not in ("http", "https") or not parsed.hostname \
-                or parsed.username or parsed.password or parsed.fragment:
+        if not Handler._url_ok(url, parsed):
             raise ValueError("آدرس پنل باید http/https معتبر باشد.")
         if not username or len(username) > 100:
             raise ValueError("یوزرنیم پنل معتبر نیست.")
+        if len(form.get("password") or "") > 1000:
+            raise ValueError("رمز پنل بیش از حد طولانی است.")
         inbound_id = parse_int(form, "inbound_id", 1, 10**9, "اینباند اصلی")
         extra_raw = (form.get("extra_inbounds") or "").replace("،", ",")
         extras = []
@@ -2634,19 +3004,21 @@ class Handler(BaseHTTPRequestHandler):
             part = norm_num(part)
             if not part:
                 continue
-            if not part.isdigit() or int(part) <= 0:
+            if not part.isdigit() or len(part) > 10 \
+                    or not 1 <= int(part) <= 10**9:
                 raise ValueError("اینباندهای اضافی باید عدد باشند.")
             if int(part) != inbound_id and int(part) not in extras:
                 extras.append(int(part))
+        if len(extras) > 20:  # delivery queries every extra inbound
+            raise ValueError("اینباند اضافی بیش از ۲۰ تا نمی‌شود.")
         config_host = (form.get("config_host") or "").strip()
         if config_host and not re.fullmatch(
                 r"[A-Za-z0-9_.-]{1,253}", config_host):
             raise ValueError("دامنه کانفیگ معتبر نیست.")
         sub_base = (form.get("sub_base") or "").strip().rstrip("/")
-        if sub_base:
-            sub = urllib.parse.urlparse(sub_base)
-            if sub.scheme not in ("http", "https") or not sub.hostname:
-                raise ValueError("لینک پایه اشتراک باید http/https معتبر باشد.")
+        if sub_base and not Handler._url_ok(
+                sub_base, urllib.parse.urlparse(sub_base)):
+            raise ValueError("لینک پایه اشتراک باید http/https معتبر باشد.")
         return {"name": name, "url": url, "username": username,
                 "password": form.get("password") or "",
                 "inbound_id": inbound_id,
@@ -2694,7 +3066,17 @@ class Handler(BaseHTTPRequestHandler):
                 if value:
                     parsed = urllib.parse.urlparse(value)
                     local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
-                    if not parsed.hostname or parsed.path not in ("", "/") \
+                    try:
+                        parsed.port
+                        port_ok = True
+                    except ValueError:
+                        port_ok = False
+                    # No userinfo: this URL is handed to every customer as
+                    # the Mini App button, credentials included.
+                    if not parsed.hostname or not port_ok \
+                            or parsed.username or parsed.password \
+                            or any(ord(ch) <= 0x20 for ch in value) \
+                            or parsed.path not in ("", "/") \
                             or parsed.query or parsed.fragment \
                             or not (parsed.scheme == "https"
                                     or (local and parsed.scheme == "http")):
@@ -2753,8 +3135,12 @@ def main(argv=None):
         print("WEBPANEL_USERNAME=" + username)
         print("WEBPANEL_PASSWORD_HASH=" + hash_password(password))
         return 0
-    if not PASSWORD_HASH:
-        print("WEBPANEL_PASSWORD_HASH is not set; run: python3 webpanel.py --hash-password",
+    if not valid_password_hash(PASSWORD_HASH):
+        print("WEBPANEL_PASSWORD_HASH is not set or malformed; "
+              "run: python3 webpanel.py --hash-password", file=sys.stderr)
+        return 2
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,32}", USERNAME):
+        print("WEBPANEL_USERNAME is invalid (3-32 chars: letters/digits/_.-)",
               file=sys.stderr)
         return 2
     if not 1 <= args.port <= 65535:

@@ -84,8 +84,23 @@ SHOP_NAME = env("SHOP_NAME", "V2Shop")
 CARD_NUMBER = env("CARD_NUMBER")
 CARD_HOLDER = env("CARD_HOLDER")
 SUPPORT_USERNAME = env("SUPPORT_USERNAME").lstrip("@")
-TRIAL_GB = float(env("TRIAL_GB", "0.5"))
-TRIAL_DAYS = int(env("TRIAL_DAYS", "1"))
+def _env_float(name, default):
+    try:
+        value = float(env(name, str(default)))
+    except ValueError:
+        return default
+    return value if value == value and abs(value) != float("inf") else default
+
+
+def _env_int(name, default):
+    try:
+        return int(env(name, str(default)))
+    except ValueError:
+        return default
+
+
+TRIAL_GB = _env_float("TRIAL_GB", 0.5)
+TRIAL_DAYS = _env_int("TRIAL_DAYS", 1)
 # Command menu shown beside the message box (exact labels requested).
 BOT_COMMANDS = [
     {"command": "start", "description": "شروع"},
@@ -108,11 +123,26 @@ SLASH_COMMAND_ROUTES = {
 
 
 def load_plans():
+    # A corrupt plans.json must not crash the bot at import time: the
+    # admin can still fix plans from inside the bot / web panel.
     path = BASE / "plans.json"
     if not path.exists():
         path = BASE / "plans.example.json"
-    plans = json.loads(path.read_text(encoding="utf-8"))
-    return {str(p["id"]): p for p in plans}
+    try:
+        plans = json.loads(path.read_text(encoding="utf-8"))
+        out = {}
+        for plan in plans:
+            if not isinstance(plan, dict) or plan.get("id") is None:
+                continue
+            try:
+                float(plan["gb"]); int(plan["days"]); int(plan["price"])
+                str(plan["title"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            out[str(plan["id"])] = plan
+        return out
+    except Exception:
+        return {}
 
 
 PLANS = load_plans()
@@ -196,6 +226,22 @@ def db():
         cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    # Indexes after the column migrations above: idx_orders_status_expires
+    # references expires_at, which older databases gain only there.
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_orders_user_status
+            ON orders(telegram_id, status);
+        CREATE INDEX IF NOT EXISTS idx_orders_status_expires
+            ON orders(status, expires_at);
+        CREATE INDEX IF NOT EXISTS idx_users_referred_by
+            ON users(referred_by);
+        CREATE INDEX IF NOT EXISTS idx_manual_stock_plan_used
+            ON manual_stock(plan_id, used);
+        CREATE INDEX IF NOT EXISTS idx_tickets_user_created
+            ON tickets(telegram_id, created_at);
+        """
+    )
     # Migrate the legacy single-panel settings into the panels table once.
     try:
         if conn.execute("SELECT COUNT(*) FROM panels").fetchone()[0]:
@@ -234,6 +280,23 @@ def set_state(conn, key, value):
         (key, str(value)),
     )
     conn.commit()
+
+
+def _state_int(conn, key, default=0):
+    """State value as int; a corrupt/legacy value must never crash the
+    polling loop (it would block every update forever)."""
+    try:
+        return int(get_state(conn, key, str(default)) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+_DIGIT_MAP = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def _ascii_digits(text):
+    """Persian/Arabic digits -> ASCII (card numbers, phone numbers)."""
+    return str(text or "").translate(_DIGIT_MAP)
 
 
 SETTING_DEFAULTS = {
@@ -478,7 +541,9 @@ def parse_plan_input(text):
     days = int(days)
     price = int(price.replace(",", "").replace("٬", ""))
     import math as _math
-    if (not title or not _math.isfinite(gb) or gb <= 0 or gb > 100000
+    if (not title or len(title) > 80
+            or (category and len(category) > 40)
+            or not _math.isfinite(gb) or gb <= 0 or gb > 100000
             or days <= 0 or days > 36500 or price < 0 or price > 10**12
             or (inbound_id is not None and inbound_id <= 0)
             or (panel_id is not None and panel_id < 0)):
@@ -561,10 +626,13 @@ def _remember_menu(chat_id, rows):
                 mapping[label] = item["callback_data"]
             elif item.get("url"):
                 mapping[label] = "url:" + item["url"]
-    if not mapping:
+    if not mapping or not (isinstance(chat_id, int) and chat_id > 0):
         return
     try:
-        conn = db()
+        # Lightweight connect: db() re-runs the whole schema migration,
+        # and this runs on every message with buttons.
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             "INSERT INTO menu_state(telegram_id,options,updated_at) VALUES(?,?,?) "
             "ON CONFLICT(telegram_id) DO UPDATE SET options=excluded.options, "
@@ -585,6 +653,35 @@ def send(chat_id, text, rows=None, parse_mode=None):
         _remember_menu(chat_id, rows)
         params["reply_markup"] = keyboard(rows)
     return tg("sendMessage", **params)
+
+
+def send_long(chat_id, text, rows=None, parse_mode=None):
+    """Send text that may exceed Telegram's 4096-char limit, split on
+    line boundaries (bulk orders: up to 20 config links in one go)."""
+    text = str(text)
+    if len(text) <= 4096:
+        return send(chat_id, text, rows, parse_mode=parse_mode)
+    chunks, current = [], ""
+    for line in text.split("\n"):
+        while len(line) > 4000:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:4000])
+            line = line[4000:]
+        if len(current) + len(line) + 1 > 4000:
+            chunks.append(current)
+            current = line
+        else:
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
+    result = None
+    for index, chunk in enumerate(chunks):
+        result = send(chat_id, chunk,
+                      rows if index == len(chunks) - 1 else None,
+                      parse_mode=parse_mode)
+    return result
 
 
 def send_inline(chat_id, text, rows, thread_id=None):
@@ -733,15 +830,18 @@ def report_thread(conn, category):
 
 
 def report_event(conn, text, rows=None, category=None):
+    """Send to the report group. Returns True only if it landed, so
+    callers (support tickets, reseller requests) can fall back to the
+    admin DM instead of telling the user it was delivered."""
     chat = get_setting(conn, "report_chat_id")
     if not chat:
-        return
+        return False
     text = str(text)[:4096]
     thread = report_thread(conn, category)
     try:
         chat_id = int(chat)
     except (TypeError, ValueError):
-        return
+        return False
     try:
         if rows:
             send_inline(chat_id, text, rows, thread_id=thread)
@@ -750,6 +850,7 @@ def report_event(conn, text, rows=None, category=None):
                message_thread_id=thread)
         else:
             send(chat_id, text)
+        return True
     except Exception as exc:
         # Topic deleted / bot lost topic rights: the report still belongs
         # in the group, so retry once without the thread instead of
@@ -760,10 +861,11 @@ def report_event(conn, text, rows=None, category=None):
                     send_inline(chat_id, text, rows)
                 else:
                     send(chat_id, text)
-                return
+                return True
             except Exception:
                 pass
         print(f"report send failed: {exc}")
+        return False
 
 
 def setup_report_group(conn, chat_id):
@@ -861,10 +963,24 @@ def restore_db_backup(conn, path):
         required = {"users", "orders", "settings", "plans", "state"}
         if not required.issubset(tables):
             raise ValueError("backup is not a V2Shop database")
+        # A file with the right table names but wrong columns would
+        # replace the live DB and then crash every handler; migrations
+        # only add columns, they cannot repair a missing core column.
+        core_columns = {
+            "users": {"telegram_id"},
+            "orders": {"id", "telegram_id", "plan_id", "amount", "status"},
+            "settings": {"key", "value"},
+            "plans": {"id", "title", "gb", "days", "price"},
+            "state": {"key", "value"},
+        }
+        for table, columns in core_columns.items():
+            present = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
+            if not columns.issubset(present):
+                raise ValueError("backup is not a V2Shop database")
         counts = {t: src.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
                   for t in sorted(required)}
         try:
-            offset = int(get_state(conn, "offset", "0") or 0)
+            offset = _state_int(conn, "offset")
         except (TypeError, ValueError):
             offset = 0
         conn.commit()
@@ -877,7 +993,7 @@ def restore_db_backup(conn, path):
     fresh = db()
     fresh.close()
     try:
-        restored_offset = int(get_state(conn, "offset", "0") or 0)
+        restored_offset = _state_int(conn, "offset")
     except (TypeError, ValueError):
         restored_offset = 0
     if offset > restored_offset:
@@ -936,7 +1052,7 @@ def expire_stale_orders(conn, max_age=48 * 3600):
     card changed. Returns how many orders were cancelled.
     """
     now = int(time.time())
-    last = int(get_state(conn, "last_stale_expire", "0") or 0)
+    last = _state_int(conn, "last_stale_expire")
     if now - last < 3600:
         return 0
     set_state(conn, "last_stale_expire", now)
@@ -950,7 +1066,7 @@ def expire_stale_orders(conn, max_age=48 * 3600):
 
 def panel_health(conn):
     now = int(time.time())
-    last = int(get_state(conn, "last_health_check", "0") or 0)
+    last = _state_int(conn, "last_health_check")
     if now - last < 600:
         return
     set_state(conn, "last_health_check", now)
@@ -962,8 +1078,11 @@ def panel_health(conn):
         if not panel.configured:
             continue
         key = f"panel_down_{panel.panel_id}"
+        # The legacy shared "panel_down" flag only counts when there is
+        # a single panel; with several panels it made a healthy panel
+        # announce a fake "connection restored" (false alarm).
         was_down = get_state(conn, key, "0") == "1" or (
-            panel.panel_id in (0, 1) and get_state(conn, "panel_down", "0") == "1")
+            len(targets) == 1 and get_state(conn, "panel_down", "0") == "1")
         try:
             try:
                 panel.get_inbound()
@@ -971,18 +1090,19 @@ def panel_health(conn):
                 time.sleep(5)
                 Panel(conn, panel.panel_id or None).get_inbound()
             if was_down:
-                set_state(conn, key, "0"); set_state(conn, "panel_down", "0")
+                set_state(conn, key, "0")
+                set_state(conn, "panel_down", "0")
                 report_event(conn, f"✅ اتصال {panel.name} برگشت.", category="errors")
                 notify_admin(f"✅ اتصال {panel.name} برگشت.")
         except Exception as exc:
             if not was_down:
-                set_state(conn, key, "1"); set_state(conn, "panel_down", "1")
+                set_state(conn, key, "1")
                 report_event(conn, f"🚨 {panel.name} قطع شد!\n{exc}", category="errors")
                 notify_admin(f"🚨 {panel.name} قطع شد!\n{exc}")
 
 def cleanup_expired(conn):
     now = int(time.time())
-    last = int(get_state(conn, "last_cleanup", "0") or 0)
+    last = _state_int(conn, "last_cleanup")
     if now - last < 86400:
         return
     set_state(conn, "last_cleanup", now)
@@ -1052,7 +1172,9 @@ def main_menu(conn, chat_id, user_id=None, banner=False):
                            "Choose an option:")
     else:
         default_welcome = f"سلام رفیق! 👋\nبه {shop} خوش اومدی. می‌تونی همیشه و هر موقعیتی به اینترنت وصل شی!\nیکی از گزینه‌ها رو انتخاب کن:"
-    welcome = get_setting(conn, "welcome_text") or default_welcome
+    # Telegram rejects messages over 4096 chars; an over-long welcome
+    # text (e.g. pasted via web panel) must not break the main menu.
+    welcome = (get_setting(conn, "welcome_text") or default_welcome)[:4096]
     if banner:
         try:
             send_photo_bytes(chat_id, Path(__file__).with_name("banner.jpg").read_bytes(),
@@ -1116,8 +1238,15 @@ class Panel:
             except (TypeError, ValueError):
                 self.inbound_id = 0
             extra = row["extra_inbounds"] or ""
-            self.config_host = row["config_host"] or val("config_host")
-            self.sub_base = (row["sub_base"] or val("sub_base_url")).rstrip("/")
+            # Global config_host/sub_base belong to the legacy main
+            # panel only; another panel with those fields cleared must
+            # not silently inherit the main panel's host/sub domain
+            # (customers would get configs pointing at the wrong server).
+            _legacy = self.base == val("panel_url").rstrip("/")
+            self.config_host = row["config_host"] or (
+                val("config_host") if _legacy else "")
+            self.sub_base = (row["sub_base"] or (
+                val("sub_base_url") if _legacy else "")).rstrip("/")
         elif self.explicit_missing:
             # A deleted panel's orders/plans must never silently operate
             # on the legacy/main panel credentials.
@@ -1148,7 +1277,7 @@ class Panel:
                 self.extra_inbound_ids.append(int(part))
         try:
             self.limit_ip = int(val("limit_ip") or 0)
-        except ValueError:
+        except (TypeError, ValueError):
             self.limit_ip = 0
         self.shop_name = val("shop_name") or SHOP_NAME
         self.jar = http.cookiejar.CookieJar()
@@ -1181,7 +1310,7 @@ class Panel:
                     and self.inbound_id
                     and (self.api_token or (self.username and self.password)))
 
-    def _request(self, method, path, payload=None):
+    def _request(self, method, path, payload=None, _auth_retried=False):
         if self.explicit_missing or self.blocked or not self.base:
             raise RuntimeError(f"panel {self.name} is not available")
         headers = {"Content-Type": "application/json"}
@@ -1198,19 +1327,48 @@ class Panel:
         if self.api_token:
             headers["Authorization"] = f"Bearer {self.api_token}"
         data = json.dumps(payload).encode() if payload is not None else None
+        # Creating a client is not idempotent: if the panel processed
+        # the POST but the response was lost (502/timeout), a blind
+        # retry creates a duplicate/orphan client. Only retry reads
+        # and idempotent writes (update/delete/login).
+        retryable = method == "GET" or any(
+            k in path for k in ("update", "del", "login", "csrf"))
+        attempts = 3 if retryable else 1
         last = None
-        for attempt in range(3):
+        for attempt in range(attempts):
             try:
                 req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
                 with self.opener.open(req, timeout=30) as resp:
-                    return json.loads(resp.read().decode())
+                    out = json.loads(resp.read().decode())
             except urllib.error.HTTPError as exc:
                 last = exc
-                if exc.code not in (403, 429, 502, 503):
+                if exc.code in (401, 403) and not self.api_token \
+                        and not _auth_retried and path not in ("/login", "/csrf-token"):
+                    # Saved session cookie expired: log in again once
+                    # instead of failing every delete/traffic/add call
+                    # until some get_inbound happens to refresh it.
+                    self.logged_in = False
+                    self.login()
+                    return self._request(method, path, payload,
+                                         _auth_retried=True)
+                if exc.code not in (429, 502, 503):
                     raise
             except Exception as exc:
                 last = exc
-            time.sleep(2 + attempt * 2)
+            else:
+                if (isinstance(out, dict) and out.get("success") is False
+                        and not self.api_token and not _auth_retried
+                        and path not in ("/login", "/csrf-token")
+                        and any(k in str(out.get("msg") or "").lower()
+                                for k in ("unauthor", "not logged",
+                                          "login required", "session"))):
+                    self.logged_in = False
+                    self.login()
+                    return self._request(method, path, payload,
+                                         _auth_retried=True)
+                return out
+            if attempt + 1 < attempts:
+                time.sleep(2 + attempt * 2)
         raise last
 
     def login(self):
@@ -1284,6 +1442,31 @@ class Panel:
         }
         target = inbound_id or self.inbound_id
         targets = [target] + [i for i in self.extra_inbound_ids if i != target]
+        # Fetch inbounds and build the config links BEFORE creating the
+        # client: a deleted extra inbound must not fail a paid order,
+        # and a client must never be created when nothing deliverable
+        # (no config link and no subscription link) can be produced.
+        host = self.config_host or urllib.parse.urlparse(self.base).hostname or ""
+        inbounds, links = {}, []
+        for target_id in targets:
+            try:
+                ib = self.get_inbound(target_id)
+            except Exception:
+                if target_id == target:
+                    raise
+                continue
+            inbounds[target_id] = ib
+            try:
+                remark = ib.get("remark") or email
+                if name:
+                    remark = f"{name} | {remark}"
+                links.append(build_config_link(ib, client, host, remark))
+            except Exception:
+                pass
+        targets = [t for t in targets if t in inbounds]
+        sub_link = f"{self.sub_base}/{sub_id}" if self.sub_base else ""
+        if not links and not sub_link:
+            raise RuntimeError("could not build a config link for this panel")
         try:
             out = self._request("POST", "/panel/api/clients/add",
                                 {"client": client, "inboundIds": targets})
@@ -1295,29 +1478,36 @@ class Panel:
                                  "settings": json.dumps({"clients": [client]})})
         if not out.get("success", True):
             raise RuntimeError(f"Panel addClient failed: {out.get('msg')}")
-        host = self.config_host or urllib.parse.urlparse(self.base).hostname or ""
-        links = []
-        for target_id in targets:
-            try:
-                ib = self.get_inbound(target_id)
-                remark = ib.get("remark") or email
-                if name:
-                    remark = f"{name} | {remark}"
-                links.append(build_config_link(ib, client, host, remark))
-            except Exception:
-                pass
-        link = "\n".join(links)
-        sub_link = f"{self.sub_base}/{sub_id}" if self.sub_base else ""
-        return link, sub_link
+        return "\n".join(links), sub_link
 
     def extend_client(self, email, add_gb, expires_at, inbound_id=None, enable=True):
-        inbound = self.get_inbound(inbound_id)
-        settings = _loads(inbound.get("settings"))
-        clients = settings.get("clients") or []
-        client = next((c for c in clients if c.get("email") == email), None)
+        # The client may live on an extra inbound, or the plan's inbound
+        # may have changed since purchase: search every inbound, like
+        # set_enabled does, instead of failing a paid renewal.
+        search = []
+        for target in [inbound_id or self.inbound_id, self.inbound_id,
+                       *self.extra_inbound_ids]:
+            if target and target not in search:
+                search.append(target)
+        client, found_inbound = None, None
+        for target in search:
+            try:
+                inbound = self.get_inbound(target)
+            except Exception:
+                continue
+            settings = _loads(inbound.get("settings"))
+            client = next((c for c in settings.get("clients") or []
+                           if c.get("email") == email), None)
+            if client:
+                found_inbound = target
+                break
         if not client:
             raise RuntimeError("client not found in panel")
-        client["totalGB"] = max(0, int((client.get("totalGB") or 0) + add_gb * GB))
+        # totalGB=0 means unlimited in 3x-ui; adding volume must not
+        # turn an unlimited client into a capped one.
+        if client.get("totalGB"):
+            client["totalGB"] = max(
+                0, int((client.get("totalGB") or 0) + add_gb * GB))
         client["expiryTime"] = int(expires_at * 1000)
         client["enable"] = bool(enable)
         try:
@@ -1327,7 +1517,7 @@ class Panel:
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
-            payload = {"id": inbound_id or self.inbound_id,
+            payload = {"id": found_inbound or inbound_id or self.inbound_id,
                        "settings": json.dumps({"clients": [client]})}
             out = self._request("POST",
                                 f"/panel/api/inbounds/updateClient/{client['id']}", payload)
@@ -1337,7 +1527,7 @@ class Panel:
 
     def set_enabled(self, email, enabled):
         self.login()
-        client = None
+        client, found_inbound = None, None
         for target in [self.inbound_id] + self.extra_inbound_ids:
             try:
                 ib = self.get_inbound(target)
@@ -1347,24 +1537,49 @@ class Panel:
             client = next((c for c in settings.get("clients") or []
                            if c.get("email") == email), None)
             if client:
+                found_inbound = target
                 break
         if not client:
             raise RuntimeError("client not found in panel")
         client["enable"] = bool(enabled)
-        out = self._request("POST",
-                            f"/panel/api/clients/update/{urllib.parse.quote(email, safe="")}",
-                            client)
+        try:
+            out = self._request("POST",
+                                f"/panel/api/clients/update/{urllib.parse.quote(email, safe="")}",
+                                client)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            payload = {"id": found_inbound or self.inbound_id,
+                       "settings": json.dumps({"clients": [client]})}
+            out = self._request("POST",
+                                f"/panel/api/inbounds/updateClient/{client['id']}", payload)
         if not out.get("success", True):
             raise RuntimeError(out.get("msg") or "panel rejected update")
         return True
 
     def delete_client(self, email):
         self.login()
+        quoted = urllib.parse.quote(email, safe="")
         try:
-            out = self._request("POST", f"/panel/api/clients/del/{urllib.parse.quote(email, safe="")}")
+            out = self._request("POST", f"/panel/api/clients/del/{quoted}")
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
+            # Older panels have no clients/del route; try the legacy
+            # per-inbound delete-by-email route before giving up
+            # (returning False left expired clients on the panel and
+            # blocked cleanup/delete forever).
+            for target in [self.inbound_id] + self.extra_inbound_ids:
+                try:
+                    out = self._request(
+                        "POST",
+                        f"/panel/api/inbounds/delClientByEmail/{target}/{quoted}")
+                except urllib.error.HTTPError as legacy_exc:
+                    if legacy_exc.code == 404:
+                        continue
+                    raise
+                if out.get("success", True):
+                    return True
             return False
         return bool(out.get("success", True))
 
@@ -1462,23 +1677,36 @@ def _loads(value):
     return value or {}
 
 
+def _header_value(headers, name):
+    for key, value in (headers or {}).items():
+        if str(key).lower() == name.lower():
+            return value
+    return ""
+
+
 def build_config_link(inbound, client, host, remark):
     protocol = (inbound.get("protocol") or "vless").lower()
     port = inbound.get("port")
     stream = _loads(inbound.get("streamSettings"))
     network = stream.get("network", "tcp")
     security = stream.get("security", "none")
-    name = urllib.parse.quote(remark)
+    name = urllib.parse.quote(remark, safe="")
+    # IPv6 literals need brackets in a URI authority.
+    uri_host = f"[{host}]" if ":" in str(host) and not str(host).startswith("[") else host
 
     if protocol == "vmess":
         ws = stream.get("wsSettings") or {}
+        httpupgrade = stream.get("httpupgradeSettings") or {}
+        xhttp = stream.get("xhttpSettings") or stream.get("splithttpSettings") or {}
+        transport = ws or httpupgrade or xhttp
         tls = stream.get("tlsSettings") or {}
         cfg = {
             "v": "2", "ps": remark, "add": host, "port": str(port),
             "id": client["id"], "aid": "0", "scy": "auto",
             "net": network, "type": "none",
-            "host": (ws.get("headers") or {}).get("Host", ""),
-            "path": ws.get("path", ""),
+            "host": _header_value(ws.get("headers"), "Host")
+                    or transport.get("host", ""),
+            "path": transport.get("path", ""),
             "tls": "tls" if security == "tls" else "",
             "sni": tls.get("serverName", ""),
         }
@@ -1489,8 +1717,9 @@ def build_config_link(inbound, client, host, remark):
         method = settings.get("method") or "chacha20-ietf-poly1305"
         userinfo = base64.urlsafe_b64encode(
             f"{method}:{client['password']}".encode()).decode().rstrip("=")
-        return f"ss://{userinfo}@{host}:{port}#{name}"
+        return f"ss://{userinfo}@{uri_host}:{port}#{name}"
     credential = client["password"] if protocol == "trojan" else client["id"]
+    credential = urllib.parse.quote(str(credential), safe="")
     params = {"type": network, "security": security}
     if protocol == "vless":
         params["encryption"] = "none"
@@ -1498,19 +1727,46 @@ def build_config_link(inbound, client, host, remark):
         ws = stream.get("wsSettings") or {}
         if ws.get("path"):
             params["path"] = ws["path"]
-        host_header = (ws.get("headers") or {}).get("Host")
+        host_header = _header_value(ws.get("headers"), "Host")
         if host_header:
             params["host"] = host_header
+    if network in ("httpupgrade", "xhttp", "splithttp"):
+        transport = (stream.get("httpupgradeSettings")
+                     or stream.get("xhttpSettings")
+                     or stream.get("splithttpSettings") or {})
+        if transport.get("path"):
+            params["path"] = transport["path"]
+        if transport.get("host"):
+            params["host"] = transport["host"]
+        if network in ("xhttp", "splithttp") and transport.get("mode"):
+            params["mode"] = transport["mode"]
+    if network == "tcp":
+        tcp = stream.get("tcpSettings") or {}
+        header = tcp.get("header") or {}
+        if header.get("type") == "http":
+            params["headerType"] = "http"
+            request = header.get("request") or {}
+            paths = request.get("path") or []
+            if paths:
+                params["path"] = paths[0]
+            host_header = _header_value(request.get("headers"), "Host")
+            if isinstance(host_header, list):
+                host_header = host_header[0] if host_header else ""
+            if host_header:
+                params["host"] = host_header
     if network == "grpc":
         grpc = stream.get("grpcSettings") or {}
         if grpc.get("serviceName"):
             params["serviceName"] = grpc["serviceName"]
+        if grpc.get("authority"):
+            params["authority"] = grpc["authority"]
     if security == "tls":
         tls = stream.get("tlsSettings") or {}
         if tls.get("serverName"):
             params["sni"] = tls["serverName"]
-        if tls.get("fingerprint"):
-            params["fp"] = tls["fingerprint"]
+        fingerprint = tls.get("fingerprint") or (tls.get("settings") or {}).get("fingerprint")
+        if fingerprint:
+            params["fp"] = fingerprint
         alpn = tls.get("alpn") or []
         if alpn:
             params["alpn"] = ",".join(alpn)
@@ -1521,18 +1777,21 @@ def build_config_link(inbound, client, host, remark):
             params["pbk"] = settings["publicKey"]
         if settings.get("fingerprint"):
             params["fp"] = settings["fingerprint"]
-        if settings.get("serverName"):
-            params["sni"] = settings["serverName"]
-        short_ids = reality.get("shortIds") or []
-        if short_ids:
-            params["sid"] = short_ids[0]
+        # Newer panels keep the SNI list in serverNames and may leave
+        # settings.serverName empty; without sni the link won't connect.
+        server_name = settings.get("serverName") or next(
+            (x for x in (reality.get("serverNames") or []) if x), "")
+        if server_name:
+            params["sni"] = server_name
+        short_id = next((x for x in (reality.get("shortIds") or []) if x), "")
+        if short_id:
+            params["sid"] = short_id
         if reality.get("spiderX"):
             params["spx"] = reality["spiderX"]
-        params["flow"] = "xtls-rprx-vision"
+        if network == "tcp":
+            params["flow"] = "xtls-rprx-vision"
     query = urllib.parse.urlencode(params)
-    return f"{protocol}://{credential}@{host}:{port}?{query}#{name}"
-
-
+    return f"{protocol}://{credential}@{uri_host}:{port}?{query}#{name}"
 
 
 # ---------------------------------------------------------------- bot logic
@@ -1542,7 +1801,7 @@ def remember_user(conn, user):
     conn.execute(
         "INSERT INTO users(telegram_id,username,first_name,created_at) VALUES(?,?,?,?) "
         "ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
-        (user["id"], user.get("username", ""), user.get("first_name", ""), int(time.time())),
+        (user["id"], user.get("username") or "", user.get("first_name") or "", int(time.time())),
     )
     conn.commit()
     if not existed and not is_admin(user["id"]):
@@ -1668,6 +1927,10 @@ def _deliver_inner(conn, order, plan):
             (order["renew_of"], order["telegram_id"])).fetchone()
         if not original or not original["client_email"]:
             raise ValueError("original service missing")
+        if not plan["days"] and (original["expires_at"] or 0) <= int(time.time()):
+            # Volume top-up paid before expiry but approved after it:
+            # extending to "now" would burn the payment for nothing.
+            raise ValueError("service already expired; renew first")
         base = max(int(time.time()), (original["expires_at"] or 0) if original else 0)
         expires_at = base + plan["days"] * 86400
         if original and original["client_email"]:
@@ -1706,8 +1969,11 @@ def _deliver_inner(conn, order, plan):
             raise RuntimeError("panel is not configured")
         if len(stock) >= quantity:
             for item in stock:
-                conn.execute("UPDATE manual_stock SET used=1, order_id=? WHERE id=?",
-                             (order["id"], item["id"]))
+                cur = conn.execute(
+                    "UPDATE manual_stock SET used=1, order_id=? "
+                    "WHERE id=? AND used=0", (order["id"], item["id"]))
+                if cur.rowcount == 0:
+                    raise RuntimeError("manual stock was just taken")
                 links.append(item["config"])
         else:
             # Names already live on this panel (legacy panel_id=0 rows
@@ -1740,8 +2006,9 @@ def _deliver_inner(conn, order, plan):
         for i, extra_email in enumerate(emails[1:], start=1):
             conn.execute(
                 "INSERT INTO orders(telegram_id,plan_id,amount,status,kind,service_name,"
-                "config_link,sub_link,client_email,expires_at,panel_id,created_at,updated_at) "
-                "VALUES(?,?,0,'delivered','purchase',?,?,?,?,?,?,?,?)",
+                "config_link,sub_link,client_email,expires_at,panel_id,created_at,updated_at,"
+                "warned,warned_vol) "
+                "VALUES(?,?,0,'delivered','purchase',?,?,?,?,?,?,?,2,1)",
                 (order["gift_to"] or order["telegram_id"], order["plan_id"],
                  order["service_name"], links[i] if i < len(links) else "",
                  subs[i] if i < len(subs) else "", extra_email, expires_at,
@@ -1780,12 +2047,16 @@ def _deliver_inner(conn, order, plan):
                        f"💎 {html.escape(name)}\n📦 {plan['gb']:g} گیگ — {plan['days']} روز\n"
                        f"━━━━━━━━━━━━━━\n🔗 <b>لینک اشتراک</b> 👇 روش بزن تا کپی بشه\n"
                        f"{all_subs}")
-            if not send_qr(order["telegram_id"], subs[0], caption,
-                           parse_mode="HTML", title=name):
+            if len(caption) > 1000:
+                send(order["telegram_id"], caption, parse_mode="HTML")
+                send_qr(order["telegram_id"], subs[0],
+                        "📷 کیو آر کد لینک اشتراک", title=name)
+            elif not send_qr(order["telegram_id"], subs[0], caption,
+                             parse_mode="HTML", title=name):
                 send(order["telegram_id"], caption, parse_mode="HTML")
         else:
-            send(order["telegram_id"],
-                 "✅ اشتراک شما فعال شد.\n\nکانفیگ:\n" + "\n\n".join(links))
+            send_long(order["telegram_id"],
+                      "✅ اشتراک شما فعال شد.\n\nکانفیگ:\n" + "\n\n".join(links))
     except Exception:
         pass  # provisioned already; a notify failure must not refund/retry
     if order["plan_id"] == "trial":
@@ -1905,6 +2176,11 @@ def recalc_order_amount(conn, order):
         if discount:
             percent = min(100, max(0, int(discount["percent"] or 0)))
             amount = int(amount * (100 - percent) / 100)
+        else:
+            # Code deleted/deactivated after it was applied: do not
+            # keep showing it at checkout while charging full price.
+            conn.execute("UPDATE orders SET discount_code=NULL WHERE id=?",
+                         (order["id"],))
     amount = max(0, amount)
     conn.execute("UPDATE orders SET amount=? WHERE id=?", (amount, order["id"]))
     conn.commit()
@@ -1943,7 +2219,7 @@ def show_checkout(conn, chat_id, order):
         return
     amount = max(0, order["amount"] or 0)
     methods = []
-    if get_setting(conn, "card_number"):
+    if amount > 0 and get_setting(conn, "card_number"):
         methods.append(btn("💳 Card-to-card payment" if en else "💳 پرداخت کارت‌به‌کارت",
                            f"pay_card:{order['id']}"))
     if amount == 0 or setting_on(conn, "wallet_enabled"):
@@ -1951,10 +2227,10 @@ def show_checkout(conn, chat_id, order):
                            f"pay_wallet:{order['id']}"))
     methods.append(btn("🏷 Discount code" if en else "🏷 کد تخفیف",
                        f"discount:{order['id']}"))
-    if amount == 0 or expected_stars(conn, amount):
+    if amount > 0 and expected_stars(conn, amount):
         methods.append(btn("⭐ Pay with Stars" if en else "⭐ پرداخت با استارز",
                            f"pay_stars:{order['id']}"))
-    if any(crypto_addr(conn, k) for k, _ in CRYPTOS):
+    if amount > 0 and any(crypto_addr(conn, k) for k, _ in CRYPTOS):
         methods.append(btn("₿ Pay with crypto" if en else "₿ پرداخت با ارز دیجیتال",
                            f"pay_crypto:{order['id']}"))
     rows = [methods[i:i + 2] for i in range(0, len(methods), 2)]
@@ -2026,12 +2302,14 @@ def expected_stars(conn, amount_toman):
 
 def refund_stars(user_id, charge_id):
     if not charge_id:
-        return
+        return False
     try:
         tg("refundStarPayment", user_id=user_id,
            telegram_payment_charge_id=charge_id)
+        return True
     except Exception as exc:
         print(f"stars refund failed: {exc}")
+        return False
 
 
 def send_stars_invoice(chat_id, amount_toman, payload, title):
@@ -2044,10 +2322,18 @@ def send_stars_invoice(chat_id, amount_toman, payload, title):
         send(chat_id, "پرداخت استارز فعلاً فعال نیست.")
         return None
     title = str(title)[:32]
-    return tg("sendInvoice", chat_id=chat_id, title=title,
-              description=f"پرداخت {amount_toman:,} تومان با {stars} استارز تلگرام"[:255],
-              payload=payload, currency="XTR",
-              prices=[{"label": title, "amount": stars}])
+    try:
+        return tg("sendInvoice", chat_id=chat_id, title=title,
+                  description=f"پرداخت {amount_toman:,} تومان با {stars} استارز تلگرام"[:255],
+                  payload=payload, currency="XTR",
+                  prices=[{"label": title, "amount": stars}])
+    except Exception as exc:
+        print(f"stars invoice failed: {exc}")
+        try:
+            send(chat_id, "پرداخت استارز فعلاً ممکن نیست؛ روش دیگری را انتخاب کنید.")
+        except Exception:
+            pass
+        return None
 
 
 def wallet_menu(conn, chat_id, user_id):
@@ -2087,6 +2373,8 @@ def referral_menu(conn, chat_id, user_id):
     try:
         rate = float(get_setting(conn, "stars_rate") or 4427)
     except ValueError:
+        rate = 4427
+    if rate <= 0 or rate != rate or rate == float("inf"):
         rate = 4427
     stars = int(withdrawable // rate) if rate else 0
     remaining = max(0, int(50 * rate) - withdrawable)
@@ -2139,7 +2427,7 @@ def expiry_warnings(conn):
     if not setting_on(conn, "renewal_reminders_enabled"):
         return
     now = int(time.time())
-    last = int(get_state(conn, "last_warn_check", "0") or 0)
+    last = _state_int(conn, "last_warn_check")
     if now - last < 3600:
         return
     set_state(conn, "last_warn_check", now)
@@ -2160,16 +2448,34 @@ def expiry_warnings(conn):
             else:
                 days = max(1, (order["expires_at"] - now) // 86400)
                 text = f"⏰ اشتراک سفارش #{order['id']} حدود {days} روز دیگر تمام می‌شود."
+            code = None
             if warned == 0:
-                code = "RENEW" + secrets.token_hex(4).upper()
-                conn.execute("INSERT INTO discounts(code,percent,max_uses,used,active,owner_id) "
-                             "VALUES(?,10,1,0,1,?) ON CONFLICT(code) DO NOTHING",
-                             (code, order["telegram_id"]))
+                # Regenerate on collision: telling the user a code that
+                # belongs to someone else (owner-bound) is a dead code.
+                for _ in range(5):
+                    code = "RENEW" + secrets.token_hex(4).upper()
+                    cur = conn.execute(
+                        "INSERT INTO discounts(code,percent,max_uses,used,active,owner_id) "
+                        "VALUES(?,10,1,0,1,?) ON CONFLICT(code) DO NOTHING",
+                        (code, order["telegram_id"]))
+                    if cur.rowcount:
+                        break
+                    code = None
                 conn.commit()
-                text += f"\n🎁 برای تمدید کد تخفیف ۱۰٪ داری: {code}"
-            send(order["telegram_id"], text,
-                 [[btn(f"🔁 تمدید #{order['id']}", f"renew:{order['id']}")],
-                  [btn("⬅️ بازگشت", "home")]])
+                if code:
+                    text += f"\n🎁 برای تمدید کد تخفیف ۱۰٪ داری: {code}"
+            try:
+                send(order["telegram_id"], text,
+                     [[btn(f"🔁 تمدید #{order['id']}", f"renew:{order['id']}")],
+                      [btn("⬅️ بازگشت", "home")]])
+            except Exception:
+                # Warning never arrived: remove the unseen code so a
+                # retry does not leave a pile of valid codes behind.
+                if code:
+                    conn.execute("DELETE FROM discounts WHERE code=? AND used=0",
+                                 (code,))
+                    conn.commit()
+                raise
             conn.execute("UPDATE orders SET warned=? WHERE id=?",
                          (stage, order["id"]))
             conn.commit()
@@ -2259,7 +2565,13 @@ def crypto_addr(conn, key):
         return ""
     value = get_setting(conn, f"crypto_{key}")
     if not value and key == "usdt_trc20":
-        value = get_setting(conn, "crypto_wallet")
+        # Legacy fallback only when the per-coin setting was never
+        # written; an explicit empty row means the admin deleted the
+        # address and it must not revive from the legacy wallet.
+        row = conn.execute("SELECT value FROM settings WHERE key=?",
+                           (f"crypto_{key}",)).fetchone()
+        if row is None:
+            value = get_setting(conn, "crypto_wallet")
     return value
 
 
@@ -2365,7 +2677,9 @@ def admin_plans_menu(conn, chat_id):
     plans = get_plans(conn)
     rows = []
     panel_names = {r["id"]: r["name"] for r in list_panels(conn)}
-    for pid, plan in plans.items():
+    ordered = sorted(plans.items(), key=lambda kv: kv[1].get("category")
+                     in ("سرویس دلخواه", "حجم اضافه"))
+    for pid, plan in ordered[:45]:
         suffix = f" 🖥{panel_names[plan['panel_id']]}" if plan.get("panel_id") in panel_names else ""
         rows.append([btn(f"✏️ {plan_text(plan)}{suffix}", f"adm:plan_edit:{pid}"),
                      btn("🗑 حذف", f"adm:plan_del:{pid}")])
@@ -2479,7 +2793,9 @@ def handle_admin_input(conn, chat_id, user_id, action, text):
         return True
     try:
         if action == "card_number":
-            digits = "".join(ch for ch in text if ch.isdigit())
+            # Persian/Arabic digits pass isdigit() but banking apps
+            # cannot copy them as a card number; store ASCII only.
+            digits = "".join(ch for ch in _ascii_digits(text) if ch.isdigit())
             if len(digits) != 16:
                 send(chat_id, "شماره کارت باید ۱۶ رقم باشد. دوباره بفرست یا دکمه بازگشت رو بزن:")
                 return True
@@ -2523,12 +2839,15 @@ def handle_admin_input(conn, chat_id, user_id, action, text):
             conn.commit()
         elif action == "discount_add":
             code, percent, max_uses = [x.strip() for x in text.split("|")]
-            if not code or len(code) > 40 or not (0 < int(percent) <= 100) or int(max_uses) < 0:
+            # Callback data is capped at 64 bytes; a long non-ASCII
+            # code would break the admin discounts keyboard entirely.
+            if (not code or len(code.encode()) > 40
+                    or not (0 < int(percent) <= 100) or int(max_uses) < 0):
                 raise ValueError
             conn.execute(
                 "INSERT INTO discounts(code,percent,max_uses,used,active) VALUES(?,?,?,0,1) "
                 "ON CONFLICT(code) DO UPDATE SET percent=excluded.percent, "
-                "max_uses=excluded.max_uses, active=1",
+                "max_uses=excluded.max_uses, active=1, owner_id=NULL",
                 (code.upper(), int(percent), int(max_uses)))
             conn.commit()
         elif action == "user_manage":
@@ -2703,7 +3022,8 @@ def handle_admin_input(conn, chat_id, user_id, action, text):
             return True
         elif action == "panel_add":
             parts = [x.strip() for x in text.split("|")]
-            if (len(parts) not in (5, 6) or not parts[0]
+            if (len(parts) not in (5, 6) or not parts[0] or len(parts[0]) > 60
+                    or len(parts[2]) > 200 or len(parts[3]) > 200
                     or not parts[1].startswith(("http://", "https://"))
                     or not urllib.parse.urlparse(parts[1]).hostname
                     or any(ch.isspace() for ch in parts[1])
@@ -2810,7 +3130,8 @@ def handle_admin_input(conn, chat_id, user_id, action, text):
                 pass
         elif action == "gift_add":
             code, amount, max_uses = [x.strip() for x in text.split("|")]
-            if not code or len(code) > 40 or int(amount) <= 0 or int(max_uses) < 0:
+            if (not code or len(code.encode()) > 40
+                    or int(amount) <= 0 or int(max_uses) < 0):
                 raise ValueError
             conn.execute(
                 "INSERT INTO gift_codes(code,amount,max_uses,used,active) VALUES(?,?,?,0,1) "
@@ -2896,6 +3217,21 @@ def handle_admin_input(conn, chat_id, user_id, action, text):
                 value = str(int(value))
             if action in ("channel_username", "support_username"):
                 value = value.lstrip("@")
+                if value and not re.fullmatch(r"[A-Za-z0-9_]{3,64}", value):
+                    raise ValueError
+            if action in ("welcome_text", "rules_text") and len(value) > 3500:
+                raise ValueError
+            if action == "shop_name" and len(value) > 60:
+                raise ValueError
+            if action == "panel_url" and value and (
+                    not value.startswith(("http://", "https://"))
+                    or not urllib.parse.urlparse(value).hostname
+                    or any(ch.isspace() for ch in value)):
+                raise ValueError
+            if action.startswith("crypto_") and action != "crypto_network" \
+                    and value and (
+                    len(value) > 200 or any(ch.isspace() for ch in value)):
+                raise ValueError
             if action == "public_base_url":
                 value = value.strip().rstrip("/")
                 if value and not value.startswith(("http://", "https://")):
@@ -2962,7 +3298,7 @@ def show_panels_admin(conn, chat_id):
     lines.append("برای وصل کردن پلن به پنل خاص، موقع ساخت/ویرایش پلن شماره پنل رو آخر فرمت بزن.")
     rows.append([btn("➕ افزودن پنل", "adm:panel_add", "success")])
     rows.append([btn("⬅️ بازگشت", "admin")])
-    send(chat_id, "\n".join(lines), rows, parse_mode="HTML")
+    send_long(chat_id, "\n".join(lines), rows, parse_mode="HTML")
 
 
 def handle_admin_callback(conn, chat_id, user_id, data):
@@ -3176,7 +3512,7 @@ def handle_admin_callback(conn, chat_id, user_id, data):
              f"درآمد: {delivered['total']:,} تومان\nدر انتظار تأیید: {pending}")
     elif data == "adm:pending":
         rows = conn.execute(
-            "SELECT * FROM orders WHERE status IN ('pending_approval','approved') ORDER BY id").fetchall()
+            "SELECT * FROM orders WHERE status IN ('pending_approval','approved') ORDER BY id LIMIT 20").fetchall()
         if not rows:
             send(chat_id, "سفارش در انتظاری نیست ✅", [[btn("⬅️ بازگشت", "admin")]])
         for order in rows:
@@ -3188,7 +3524,7 @@ def handle_admin_callback(conn, chat_id, user_id, data):
     elif data == "adm:gifts":
         rows = conn.execute("SELECT * FROM gift_codes ORDER BY code").fetchall()
         buttons = [[btn(f"🗑 {r['code']} — {r['amount']:,} تومان ({r['used']}/{r['max_uses'] or '∞'})",
-                         f"adm:gift_del:{r['code']}")] for r in rows]
+                         f"adm:gift_del:{r['code']}")] for r in rows[:90]]
         buttons.append([btn("➕ ساخت کد هدیه", "adm:gift_add")])
         buttons.append([btn("⬅️ بازگشت", "admin")])
         send(chat_id, "🎁 کدهای هدیه\n━━━━━━━━━━━━━━\nبرای حذف روی کد بزن:", buttons)
@@ -3201,7 +3537,7 @@ def handle_admin_callback(conn, chat_id, user_id, data):
     elif data == "adm:discounts":
         rows = conn.execute("SELECT * FROM discounts ORDER BY code").fetchall()
         buttons = [[btn(f"🗑 {r['code']} — {r['percent']}٪ ({r['used']}/{r['max_uses'] or '∞'})",
-                         f"adm:discount_del:{r['code']}")] for r in rows]
+                         f"adm:discount_del:{r['code']}")] for r in rows[:90]]
         buttons.append([btn("➕ افزودن کد تخفیف", "adm:discount_add")])
         buttons.append([btn("⬅️ بازگشت", "admin")])
         send(chat_id, "🏷 کدهای تخفیف\n━━━━━━━━━━━━━━\nبرای حذف روی کد بزن:", buttons)
@@ -3293,7 +3629,7 @@ def handle_admin_callback(conn, chat_id, user_id, data):
             lines.append(f"💰 موجودی: {r['balance'] or 0:,} تومان")
             lines.append(f"💎 سرویس فعال: {r['services']}"
                          + ("  |  💼 نماینده" if r['is_reseller'] else ""))
-        send(chat_id, "\n".join(lines), [[btn("⬅️ بازگشت", "admin")]])
+        send_long(chat_id, "\n".join(lines), [[btn("⬅️ بازگشت", "admin")]])
     elif data == "adm:cryptos":
         rows = [[btn(f"{label} {'✅' if crypto_addr(conn, key) else '❌'}",
                      f"adm:crypto_{key}")] for key, label in CRYPTOS]
@@ -3332,6 +3668,10 @@ def channel_gate(conn, chat_id, user_id):
         member = tg("getChatMember", chat_id=f"@{channel}", user_id=user_id)
         if member.get("status") in ("member", "administrator", "creator"):
             return True
+        # A restricted member is still a member; without this they are
+        # locked out forever behind a join button they cannot use.
+        if member.get("status") == "restricted" and member.get("is_member"):
+            return True
     except Exception:
         return True  # bot is not channel admin yet; do not lock customers out
     try:
@@ -3360,6 +3700,9 @@ def handle_user_input(conn, chat_id, user, action, text):
             recipient = int(text.strip())
         except ValueError:
             send(chat_id, "فقط آیدی عددی بفرست:")
+            return True
+        if recipient == user_id:
+            send(chat_id, "هدیه به خودت ممکن نیست؛ آیدی دوستت رو بفرست:")
             return True
         if not user_row(conn, recipient) or is_banned(conn, recipient):
             send(chat_id, "این کاربر هنوز ربات رو استارت نکرده. اول بگو ربات رو استارت کنه، بعد دوباره بفرست.")
@@ -3526,6 +3869,11 @@ def handle_user_input(conn, chat_id, user, action, text):
         wallet_menu(conn, chat_id, user_id)
         return True
     if action == "wallet_transfer":
+        if not setting_on(conn, "wallet_enabled"):
+            set_admin_action(conn, user_id, None)
+            send(chat_id, "کیف پول موقتاً غیرفعال است.")
+            main_menu(conn, chat_id, user_id)
+            return True
         try:
             target_text, amount_text = text.replace("|", " ").split()
             target, amount = int(target_text), int(amount_text)
@@ -3560,7 +3908,8 @@ def handle_user_input(conn, chat_id, user, action, text):
             daily = float(parts[3]) if len(parts) > 3 else 0
             import math as _math
             if (not name or not _math.isfinite(gb) or not 1 <= gb <= 500
-                    or not 1 <= days <= 365 or daily < 0):
+                    or not 1 <= days <= 365 or not _math.isfinite(daily)
+                    or daily < 0):
                 raise ValueError
         except (ValueError, IndexError):
             send(chat_id, "این‌طور بفرست:\nنام سرویس | حجم گیگ | روز | محدودیت روزانه گیگ\nمثلاً: سرویس من | 50 | 30 | 2")
@@ -3580,8 +3929,11 @@ def handle_user_input(conn, chat_id, user, action, text):
             main_menu(conn, chat_id, user_id)
             return True
         set_admin_action(conn, user_id, None)
-        price = max(1, int(gb * per_gb))
-        plan_id = f"custom_{user_id}_{int(time.time())}"
+        import math as _math2
+        price = max(1, _math2.ceil(gb * per_gb))
+        # Timestamp-only ids collide when two custom orders land in the
+        # same second (PK conflict crashed the update with no reply).
+        plan_id = f"custom_{user_id}_{secrets.token_hex(4)}"
         conn.execute(
             "INSERT INTO plans(id,title,gb,days,price,category) VALUES(?,?,?,?,?,'سرویس دلخواه')",
             (plan_id, name, gb, days, price))
@@ -3601,11 +3953,15 @@ def handle_user_input(conn, chat_id, user, action, text):
         cur = conn.execute("UPDATE orders SET service_name=? WHERE id=? AND telegram_id=? AND status='checkout'",
                      (name or None, order_id, user_id))
         conn.commit()
-        if cur.rowcount:
+        if cur.rowcount and name:
             send(chat_id, f"✏️ اسم کانفیگ «{name}» ثبت شد ✅")
+        elif cur.rowcount:
+            send(chat_id, "✏️ اسم کانفیگ پاک شد؛ اسم پیش‌فرض استفاده می‌شه.")
         else:
             send(chat_id, "این سفارش دیگر فعال نیست؛ اسم ثبت نشد.")
-        order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        order = conn.execute(
+            "SELECT * FROM orders WHERE id=? AND telegram_id=?",
+            (order_id, user_id)).fetchone()
         if order and order["status"] == "checkout":
             show_checkout(conn, chat_id, order)
         else:
@@ -3613,20 +3969,34 @@ def handle_user_input(conn, chat_id, user, action, text):
         return True
     if action.startswith("rename:"):
         order_id = int(action.split(":", 1)[1])
+        new_name = exact_service_name(text)
+        if not new_name:
+            send(chat_id, "نام خالیه؛ یک نام بفرست یا دکمه بازگشت رو بزن:")
+            return True
         set_admin_action(conn, user_id, None)
-        row = conn.execute("SELECT config_link FROM orders WHERE id=? AND telegram_id=?",
-                           (order_id, user_id)).fetchone()
-        new_link = row["config_link"] if row else None
+        row = conn.execute(
+            "SELECT config_link FROM orders WHERE id=? AND telegram_id=? "
+            "AND status='delivered'", (order_id, user_id)).fetchone()
+        if not row:
+            send(chat_id, "این سرویس پیدا نشد؛ نام تغییر نکرد.")
+            show_my(conn, chat_id, user_id)
+            return True
+        new_link = row["config_link"]
         if new_link:
             lines = []
             for line in new_link.splitlines():
+                if line.startswith("vmess://"):
+                    # The remark lives inside the base64 payload; a
+                    # "#name" fragment would corrupt the link.
+                    lines.append(line)
+                    continue
                 base, _, frag = line.partition("#")
                 old = urllib.parse.unquote(frag)
                 loc = old.split(" | ", 1)[1] if " | " in old else old
-                lines.append(base + "#" + urllib.parse.quote(f"{exact_service_name(text)} | {loc}"))
+                lines.append(base + "#" + urllib.parse.quote(f"{new_name} | {loc}"))
             new_link = "\n".join(lines)
         conn.execute("UPDATE orders SET service_name=?, config_link=? WHERE id=? AND telegram_id=? AND status='delivered'",
-                     (exact_service_name(text), new_link, order_id, user_id))
+                     (new_name, new_link, order_id, user_id))
         conn.commit()
         send(chat_id, "نام سرویس تغییر کرد ✅")
         show_my(conn, chat_id, user_id)
@@ -3645,7 +4015,7 @@ def handle_user_input(conn, chat_id, user, action, text):
             return True
         set_admin_action(conn, user_id, None)
         send_stars_invoice(chat_id, amount, f"wallet:{user_id}:{amount}",
-                           "شارژ کیف پول آی‌پروکسی")
+                           "شارژ کیف پول")
         return True
     if action == "support":
         en = user_lang(conn, user_id) == "en"
@@ -3675,14 +4045,15 @@ def handle_user_input(conn, chat_id, user, action, text):
             f"💬 تیکت پشتیبانی #{cur.lastrowid}\n"
             f"کاربر: {user.get('first_name','')} (@{user.get('username','-')}) [{user_id}]\n\n{text}")
         rows = [[btn("✉️ پاسخ", f"ticket_reply:{cur.lastrowid}")]]
+        delivered = False
         if get_setting(conn, "report_chat_id"):
-            report_event(conn, ticket_text, rows, category="support")
-            delivered = True
-        elif ADMIN_ID:
-            notify_admin(ticket_text, rows)
-            delivered = True
-        else:
-            delivered = False
+            delivered = report_event(conn, ticket_text, rows, category="support")
+        if not delivered and ADMIN_ID:
+            try:
+                notify_admin(ticket_text, rows)
+                delivered = True
+            except Exception:
+                delivered = False
         if delivered:
             send(chat_id, "Your message was sent to support ✅" if en
                  else "پیام شما برای پشتیبانی ارسال شد ✅")
@@ -3821,7 +4192,8 @@ def handle_message(conn, msg):
         return
     contact = msg.get("contact")
     if contact and contact.get("user_id") == user.get("id"):
-        phone = "".join(ch for ch in contact.get("phone_number", "") if ch.isdigit())
+        phone = "".join(ch for ch in _ascii_digits(contact.get("phone_number", ""))
+                        if ch.isdigit())
         action = get_admin_action(conn, user["id"])
         dup = conn.execute(
             "SELECT telegram_id FROM users WHERE phone=? AND trial_used=1 AND telegram_id!=?",
@@ -3830,6 +4202,11 @@ def handle_message(conn, msg):
         conn.commit()
         if action == "trial_phone":
             set_admin_action(conn, user["id"], None)
+            if get_setting(conn, "maintenance") == "1" and not is_admin(user["id"]):
+                # Contact handling runs before the maintenance gate;
+                # sharing a number must not bypass it into a trial.
+                send(chat_id, "🔧 فروشگاه موقتاً در حال تعمیرات است؛ کمی بعد دوباره سر بزن.")
+                return
             if dup:
                 send(chat_id, "با این شماره قبلاً تست رایگان گرفته شده است.")
                 main_menu(conn, chat_id, user["id"])
@@ -3849,7 +4226,7 @@ def handle_message(conn, msg):
         total = payment.get("total_amount") or 0
         valid = (payment.get("currency") == "XTR" and bool(charge_id)
                  and not is_banned(conn, user["id"]))
-        if valid and charge_id and get_state(conn, f"stars_charge:{charge_id}"):
+        if charge_id and get_state(conn, f"stars_charge:{charge_id}"):
             return  # replay of an already-processed payment
         handled = False
         try:
@@ -3858,21 +4235,48 @@ def handle_message(conn, msg):
                 uid, amount = int(uid), int(amount)
                 if (uid == user["id"] and 0 < amount <= 10**12
                         and total == expected_stars(conn, amount)):
+                    # Marker + credit in ONE transaction: a crash or a
+                    # redelivered update can never credit twice.
+                    cur = conn.execute(
+                        "INSERT INTO state(key,value) VALUES(?,?) "
+                        "ON CONFLICT(key) DO NOTHING",
+                        (f"stars_charge:{charge_id}", "1"))
+                    if cur.rowcount == 0:
+                        conn.rollback()
+                        return
                     conn.execute("UPDATE users SET balance=balance+? WHERE telegram_id=?",
                                  (amount, uid))
                     conn.commit()
                     handled = True
-                    send(chat_id, f"⭐ کیف پول {amount:,} تومان با استارز شارژ شد.")
+                    try:
+                        send(chat_id, f"⭐ کیف پول {amount:,} تومان با استارز شارژ شد.")
+                    except Exception:
+                        pass
             elif valid and payload.startswith("order:"):
                 order = conn.execute("SELECT * FROM orders WHERE id=?",
                                      (int(payload.split(":", 1)[1]),)).fetchone()
                 plan = get_plans(conn).get(order["plan_id"]) if order else None
-                if (order and plan and order["telegram_id"] == user["id"]
+                if order and order["payment_ref"] == f"stars:{charge_id}":
+                    # This exact charge already paid for the order
+                    # (crash/redelivery after approval): never refund
+                    # a delivered/approved service.
+                    handled = True
+                    set_state(conn, f"stars_charge:{charge_id}", "1")
+                elif (order and plan and order["telegram_id"] == user["id"]
                         and order["status"] == "checkout"
                         and (order["amount"] or 0) > 0
                         and total == expected_stars(conn, order["amount"])):
-                    conn.execute("UPDATE orders SET status='approved', updated_at=? WHERE id=?",
-                                 (int(time.time()), order["id"]))
+                    cur = conn.execute(
+                        "INSERT INTO state(key,value) VALUES(?,?) "
+                        "ON CONFLICT(key) DO NOTHING",
+                        (f"stars_charge:{charge_id}", "1"))
+                    if cur.rowcount == 0:
+                        conn.rollback()
+                        return
+                    conn.execute(
+                        "UPDATE orders SET status='approved', payment_ref=?, "
+                        "updated_at=? WHERE id=?",
+                        (f"stars:{charge_id}", int(time.time()), order["id"]))
                     conn.commit()
                     handled = True
                     try:
@@ -3880,17 +4284,24 @@ def handle_message(conn, msg):
                     except Exception as exc:
                         # Paid but not provisioned: keep 'approved' so admin
                         # can retry from pending list; never silently drop.
-                        send(chat_id, "⭐ پرداخت انجام شد ولی ساخت کانفیگ ناموفق بود؛ مدیریت پیگیری می‌کند.")
+                        try:
+                            send(chat_id, "⭐ پرداخت انجام شد ولی ساخت کانفیگ ناموفق بود؛ مدیریت پیگیری می‌کند.")
+                        except Exception:
+                            pass
                         if ADMIN_ID:
                             notify_admin(f"⚠️ سفارش استارز #{order['id']} پرداخت شد ولی تحویل نشد: {exc}\nاز «سفارش‌های در انتظار» دوباره تأییدش کن.")
         except (ValueError, IndexError, TypeError):
+            conn.rollback()
             handled = False
-        if charge_id:
-            set_state(conn, f"stars_charge:{charge_id}", "1" if handled else "refunded")
         if not handled:
-            refund_stars(user["id"], charge_id)
+            refunded = refund_stars(user["id"], charge_id)
+            if charge_id:
+                set_state(conn, f"stars_charge:{charge_id}",
+                          "refunded" if refunded else "refund_failed")
             try:
-                send(chat_id, "⭐ پرداخت استارز معتبر نبود و مبلغ برگشت خورد.")
+                send(chat_id, "⭐ پرداخت استارز معتبر نبود و مبلغ برگشت خورد."
+                     if refunded else
+                     "⭐ پرداخت استارز معتبر نبود؛ برگشت مبلغ ناموفق بود، با پشتیبانی در تماس باشید.")
             except Exception:
                 pass
         return
@@ -4016,33 +4427,35 @@ def handle_message(conn, msg):
     awaiting = conn.execute("SELECT action FROM admin_state WHERE telegram_id=?",
                             (user["id"],)).fetchone()
     if awaiting and text:
-        row = conn.execute("SELECT options FROM menu_state WHERE telegram_id=?",
-                           (user["id"],)).fetchone()
-        mapping = {}
-        if row:
-            try:
-                mapping = json.loads(row["options"])
-            except (ValueError, TypeError):
-                mapping = {}
-        if isinstance(mapping, dict) and text in mapping:
-            set_admin_action(conn, user["id"], None)
-            handle_callback(conn, {"id": "text-menu", "from": user,
-                                   "message": {"chat": {"id": chat_id}},
-                                   "data": mapping[text]})
-            return
-        # Escape hatch: an exact main-menu label or a known slash command
-        # while a customer prompt is armed is navigation, not prompt
-        # input (it used to become a support ticket / gift code / amount
-        # error and trap the user in the prompt). Admin prompts keep
-        # consuming input verbatim (e.g. broadcast text).
         action = awaiting["action"] or ""
         user_action = action in (
             "gift_redeem", "support", "custom_service", "wallet_amount",
             "wallet_stars_amount", "wallet_transfer", "trial_phone") or \
             action.startswith(("gift_to:", "discount:", "qty:", "config_name:",
                                "rename:", "wallet_crypto_amount"))
-        if user_action and (text in commands or text in ("/start", "/my", "/admin")
-                            or text.startswith("/start ")):
+        # Admin prompts consume input verbatim (e.g. broadcast text that
+        # happens to equal a button label must be broadcast, not
+        # navigate away and silently drop the broadcast).
+        if user_action or not is_admin(user["id"]):
+            row = conn.execute("SELECT options FROM menu_state WHERE telegram_id=?",
+                               (user["id"],)).fetchone()
+            mapping = {}
+            if row:
+                try:
+                    mapping = json.loads(row["options"])
+                except (ValueError, TypeError):
+                    mapping = {}
+            if isinstance(mapping, dict) and text in mapping:
+                set_admin_action(conn, user["id"], None)
+                handle_callback(conn, {"id": "text-menu", "from": user,
+                                       "message": {"chat": {"id": chat_id}},
+                                       "data": mapping[text]})
+                return
+        # Escape hatch: an exact main-menu label or a slash command
+        # while a customer prompt is armed is navigation, not prompt
+        # input (it used to become a support ticket / gift code / amount
+        # error and trap the user in the prompt).
+        if user_action and (text in commands or text.startswith("/")):
             set_admin_action(conn, user["id"], None)
             awaiting = None
     if awaiting and text:
@@ -4065,7 +4478,7 @@ def handle_message(conn, msg):
     if text == "🛒 خرید اشتراک":
         if channel_gate(conn, chat_id, user["id"]):
             lang = user_lang(conn, user["id"])
-            rows = [[btn(plan_text(p, lang), f"plan:{pid}")] for pid, p in get_plans(conn).items() if p.get("category") not in ("سرویس دلخواه", "حجم اضافه")]
+            rows = [[btn(plan_text(p, lang), f"plan:{pid}")] for pid, p in list(get_plans(conn).items())[:90] if p.get("category") not in ("سرویس دلخواه", "حجم اضافه") and plan_panel_available(conn, p)]
             rows.append([btn(STRINGS[lang]["back"], "home")])
             send(chat_id, STRINGS[lang]["choose_plan"], rows)
         return
@@ -4111,10 +4524,24 @@ def handle_message(conn, msg):
         "SELECT * FROM orders WHERE telegram_id=? AND status='awaiting_receipt' ORDER BY id DESC LIMIT 1",
         (user["id"],),
     ).fetchone()
+    text_is_receipt = False
+    if pending and text and not text.startswith("/"):
+        row = conn.execute("SELECT options FROM menu_state WHERE telegram_id=?",
+                           (user["id"],)).fetchone()
+        mapping = {}
+        if row:
+            try:
+                mapping = json.loads(row["options"])
+            except (ValueError, TypeError):
+                mapping = {}
+        on_payment_screen = isinstance(mapping, dict) and (
+            f"cancel_order:{pending['id']}" in mapping.values())
+        looks_like_hash = len(text) >= 20 and " " not in text
+        text_is_receipt = on_payment_screen or looks_like_hash
     # A slash command is navigation, never a receipt ("/start" used to be
     # submitted as receipt text while a payment was awaiting one).
     if pending and (msg.get("photo") or msg.get("document")
-                    or (text and not text.startswith("/"))):
+                    or text_is_receipt):
         file_id = (msg["photo"][-1]["file_id"] if msg.get("photo")
                    else (msg.get("document") or {}).get("file_id", ""))
         text = text or (msg.get("caption") or "").strip()
@@ -4179,12 +4606,19 @@ def handle_message(conn, msg):
         return
 
     if text.startswith("/admin") and is_admin(user.get("id")):
+        set_admin_action(conn, user["id"], None)
         admin_menu(conn, chat_id)
     elif text.startswith("/start") or text == "منو":
+        set_admin_action(conn, user["id"], None)
         main_menu(conn, chat_id, user["id"])
     elif text.startswith("/my"):
+        set_admin_action(conn, user["id"], None)
         show_my(conn, chat_id, user["id"])
     else:
+        # Sticker/empty/photo-without-receipt while a prompt was armed
+        # used to show the menu but keep the prompt armed, so the next
+        # text was silently consumed by the old prompt.
+        set_admin_action(conn, user["id"], None)
         main_menu(conn, chat_id, user["id"])
 
 
@@ -4260,16 +4694,27 @@ def show_service(conn, chat_id, telegram_id, order_id):
     if order["sub_link"]:
         lines += ["━━━━━━━━━━━━━━", "🔗 <b>لینک اشتراک</b> 👇 روش بزن تا کپی بشه",
                   f"<code>{html.escape(order['sub_link'])}</code>"]
-    buttons = [[btn("📊 حجم باقی‌مانده", f"usage:{order['id']}", "primary"),
-                btn("🔁 تمدید سرویس", f"renew:{order['id']}", "success")],
-               [btn("✏️ تغییر نام", f"rename:{order['id']}"),
-                btn("⏸ تعلیق سرویس" if not order["suspended"] else "▶️ فعال‌سازی سرویس",
-                    f"suspend:{order['id']}")],
-               [btn("➕ خرید حجم اضافه", f"topup:{order['id']}", "success"),
-                btn("🔄 تغییر کانفیگ", f"reset_config:{order['id']}")],
-               [btn("🎁 هدیه این سرویس به دوست", f"gift_service:{order['id']}"),
-                btn("🗑 حذف سرویس", f"delete_service:{order['id']}", "danger")],
-               [btn("⬅️ بازگشت", "my")]]
+    if order["client_email"]:
+        buttons = [[btn("📊 حجم باقی‌مانده", f"usage:{order['id']}", "primary"),
+                    btn("🔁 تمدید سرویس", f"renew:{order['id']}", "success")],
+                   [btn("✏️ تغییر نام", f"rename:{order['id']}"),
+                    btn("⏸ تعلیق سرویس" if not order["suspended"] else "▶️ فعال‌سازی سرویس",
+                        f"suspend:{order['id']}")],
+                   [btn("➕ خرید حجم اضافه", f"topup:{order['id']}", "success"),
+                    btn("🔄 تغییر کانفیگ", f"reset_config:{order['id']}")],
+                   [btn("🎁 هدیه این سرویس به دوست", f"gift_service:{order['id']}"),
+                    btn("🗑 حذف سرویس", f"delete_service:{order['id']}", "danger")],
+                   [btn("⬅️ بازگشت", "my")]]
+    else:
+        # Manual-stock config: no panel client exists, so renew /
+        # top-up / suspend / reset cannot work. Offering them let the
+        # customer pay for a renewal that could never be delivered,
+        # and "suspend" only flipped a local flag while the config
+        # kept working.
+        buttons = [[btn("✏️ تغییر نام", f"rename:{order['id']}"),
+                    btn("🎁 هدیه این سرویس به دوست", f"gift_service:{order['id']}")],
+                   [btn("🗑 حذف سرویس", f"delete_service:{order['id']}", "danger")],
+                   [btn("⬅️ بازگشت", "my")]]
     if order["sub_link"] and send_qr(chat_id, order["sub_link"],
                                     "\n".join(lines), buttons, "HTML",
                                     title=name):
@@ -4308,8 +4753,16 @@ def do_trial(conn, chat_id, user):
     conn.commit()
     order = conn.execute("SELECT * FROM orders WHERE id=?", (cur.lastrowid,)).fetchone()
     try:
-        deliver(conn, order, {"gb": float(get_setting(conn, "trial_gb")),
-                              "days": int(get_setting(conn, "trial_days"))})
+        trial_gb = float(get_setting(conn, "trial_gb") or TRIAL_GB)
+        trial_days = int(float(get_setting(conn, "trial_days") or TRIAL_DAYS))
+    except (TypeError, ValueError):
+        trial_gb, trial_days = TRIAL_GB, TRIAL_DAYS
+    if not (0 < trial_gb <= 1000):
+        trial_gb = TRIAL_GB if 0 < TRIAL_GB <= 1000 else 0.5
+    if not (0 < trial_days <= 365):
+        trial_days = TRIAL_DAYS if 0 < TRIAL_DAYS <= 365 else 1
+    try:
+        deliver(conn, order, {"gb": trial_gb, "days": trial_days})
     except Exception as exc:
         conn.execute("UPDATE orders SET status='cancelled' WHERE id=? AND status!='delivered'",
                      (order["id"],))
@@ -4338,11 +4791,15 @@ def stamp_receipt(cb, chat_id, label):
     empty = {"inline_keyboard": []}
     try:
         if msg.get("caption") is not None:
+            # Truncate the base, not the label: a full-length caption
+            # used to slice the decision stamp itself off.
+            caption = base[:1000 - len(label) - 2] + "\n\n" + label
             tg("editMessageCaption", chat_id=chat_id, message_id=mid,
-               caption=(base + "\n\n" + label)[:1000], reply_markup=empty)
+               caption=caption, reply_markup=empty)
         else:
             tg("editMessageText", chat_id=chat_id, message_id=mid,
-               text=base + "\n\n" + label, reply_markup=empty)
+               text=base[:4096 - len(label) - 2] + "\n\n" + label,
+               reply_markup=empty)
         return True
     except Exception:
         return False
@@ -4366,6 +4823,11 @@ def handle_callback(conn, cb):
         return
     if is_banned(conn, user["id"]):
         send(chat_id, "دسترسی شما مسدود شده است.")
+        return
+    if chat_id < 0 and not data.startswith(
+            ("approve:", "reject:", "ticket_reply:", "reseller_on:")):
+        # In a group only report actions work; shop/admin screens in a
+        # group would expose e.g. the card number to every member.
         return
     if chat_id > 0 and not channel_gate(conn, chat_id, user["id"]):
         return
@@ -4408,7 +4870,7 @@ def handle_callback(conn, cb):
         main_menu(conn, chat_id, user["id"])
         return
     if data == "rules":
-        send(chat_id, get_setting(conn, "rules_text") or "قوانین خرید هنوز تنظیم نشده است.",
+        send(chat_id, (get_setting(conn, "rules_text") or "قوانین خرید هنوز تنظیم نشده است.")[:4096],
              [[btn("⬅️ بازگشت", "home")]])
         return
     if data == "custom_service":
@@ -4489,7 +4951,10 @@ def handle_callback(conn, cb):
                 send(chat_id, "حجم سرویس تمام شده؛ اول حجم اضافه یا تمدید بخر.")
                 main_menu(conn, chat_id, user["id"])
                 return
-            gb_left = (total - used) / GB if total else 1
+            # total=0 is unlimited in 3x-ui; resetting must not cap
+            # the new client at 1 GB. add_client total_gb=0 keeps it
+            # unlimited (totalGB=0).
+            gb_left = (total - used) / GB if total else 0
             remaining = (order["expires_at"] or int(time.time())) - int(time.time())
             days_left = max(1, -(-remaining // 86400))
             email = f"v2shop-{oid}-r{secrets.token_hex(2)}"
@@ -4622,27 +5087,38 @@ def handle_callback(conn, cb):
         original_id = int(data.split(":", 1)[1])
         original = conn.execute(
             "SELECT id FROM orders WHERE id=? AND telegram_id=? AND status='delivered' "
-            "AND kind NOT IN ('renewal','wallet_charge')",
+            "AND kind NOT IN ('renewal','wallet_charge') "
+            "AND client_email IS NOT NULL AND client_email!=''",
             (original_id, user["id"])).fetchone()
         if not original:
             send(chat_id, "این سرویس برای تمدید پیدا نشد.")
             return
         rows = [[btn(plan_text(p), f"renewplan:{original_id}:{pid}")]
-                for pid, p in get_plans(conn).items()
-                if p.get("category") not in ("سرویس دلخواه", "حجم اضافه")]
+                for pid, p in list(get_plans(conn).items())[:90]
+                if p.get("category") not in ("سرویس دلخواه", "حجم اضافه")
+                and plan_panel_available(conn, p)]
         rows.append([btn("⬅️ بازگشت", "my")])
         send(chat_id, "پلن تمدید را انتخاب کن:", rows)
         return
     if data.startswith("renewplan:"):
-        _, original_id, plan_id = data.split(":", 2)
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            main_menu(conn, chat_id, user["id"])
+            return
+        _, original_id, plan_id = parts
         plan = get_plans(conn).get(plan_id)
         original = conn.execute(
             "SELECT id FROM orders WHERE id=? AND telegram_id=? AND status='delivered' "
-            "AND kind NOT IN ('renewal','wallet_charge')",
+            "AND kind NOT IN ('renewal','wallet_charge') "
+            "AND client_email IS NOT NULL AND client_email!=''",
             (int(original_id), user["id"])).fetchone()
         if (not plan or plan.get("category") in ("سرویس دلخواه", "حجم اضافه")
                 or not plan_panel_available(conn, plan) or not original):
             send(chat_id, "این پلن یا سرویس دیگر موجود نیست.")
+            return
+        if too_many_open_orders(conn, user["id"]):
+            send(chat_id, "سفارش باز زیادی داری؛ اول آن‌ها را لغو یا کامل کن.")
+            main_menu(conn, chat_id, user["id"])
             return
         now = int(time.time())
         cur = conn.execute(
@@ -4689,7 +5165,7 @@ def handle_callback(conn, cb):
         if row.get("is_reseller"):
             send(chat_id, "نمایندگی شما فعال است ✅", [[btn("🏠 منوی اصلی", "home")]])
             return
-        last = int(get_state(conn, f"reseller_req:{user['id']}", "0") or 0)
+        last = _state_int(conn, f"reseller_req:{user['id']}")
         if int(time.time()) - last < 86400:
             send(chat_id, "درخواست نمایندگی شما قبلاً ثبت شده و در حال بررسی است.",
                  [[btn("🏠 منوی اصلی", "home")]])
@@ -4698,13 +5174,18 @@ def handle_callback(conn, cb):
         text = (f"💼 درخواست فعال‌سازی نمایندگی\nکاربر: {user.get('first_name','')} "
                 f"(@{user.get('username') or '-'} — {user['id']})")
         rows = [[btn("✅ فعال کن", f"reseller_on:{user['id']}")]]
-        try:
-            if get_setting(conn, "report_chat_id"):
-                report_event(conn, text, rows, category="reseller")
-            elif ADMIN_ID:
+        delivered = False
+        if get_setting(conn, "report_chat_id"):
+            delivered = report_event(conn, text, rows, category="reseller")
+        if not delivered and ADMIN_ID:
+            try:
                 notify_admin(text, rows)
-        except Exception:
-            pass
+                delivered = True
+            except Exception:
+                pass
+        if not delivered:
+            # Nobody saw the request; do not block a retry for 24h.
+            set_state(conn, f"reseller_req:{user['id']}", 0)
         send(chat_id, "درخواست نمایندگی شما ثبت شد؛ بعد از بررسی مدیریت فعال می‌شود.",
              [[btn("🏠 منوی اصلی", "home")]])
         return
@@ -4821,8 +5302,8 @@ def handle_callback(conn, cb):
         cur = conn.execute(
             "UPDATE users SET last_wheel=? WHERE telegram_id=? "
             "AND COALESCE(last_wheel,'')!=?", (today, user["id"], today))
-        conn.commit()
         if cur.rowcount == 0:
+            conn.rollback()
             send(chat_id,
                  "🎡 You already spun today; come back tomorrow!" if en
                  else "🎡 امروز گردونه رو چرخوندی؛ فردا دوباره بیا!",
@@ -4845,13 +5326,20 @@ def handle_callback(conn, cb):
             text = ("🎉 Congrats! You won 20 loyalty points!" if en
                     else "🎉 تبریک! ۲۰ امتیاز وفاداری بردی!")
         else:
-            code = "WHEEL" + secrets.token_hex(4).upper()
-            conn.execute(
-                "INSERT INTO discounts(code,percent,max_uses,used,active,owner_id) "
-                "VALUES(?,10,1,0,1,?) ON CONFLICT(code) DO NOTHING",
-                (code, user["id"]))
+            code = None
+            for _ in range(5):
+                candidate = "WHEEL" + secrets.token_hex(4).upper()
+                cur = conn.execute(
+                    "INSERT INTO discounts(code,percent,max_uses,used,active,owner_id) "
+                    "VALUES(?,10,1,0,1,?) ON CONFLICT(code) DO NOTHING",
+                    (candidate, user["id"]))
+                if cur.rowcount:
+                    code = candidate
+                    break
             text = (f"🎉 Congrats! You won a 10% discount code:\n{code}" if en
-                    else f"🎉 تبریک! کد تخفیف ۱۰٪ بردی:\n{code}")
+                    else f"🎉 تبریک! کد تخفیف ۱۰٪ بردی:\n{code}") if code else \
+                   ("🎡 The wheel spun... nothing this time 😅" if en
+                    else "🎡 گردونه چرخید... این بار پوچ بود 😅")
         conn.commit()
         send(chat_id, text, [[btn(STRINGS["en" if en else "fa"]["back"], "home")]])
         return
@@ -4913,17 +5401,26 @@ def handle_callback(conn, cb):
         send_inline(chat_id, "➕ چقدر حجم اضافه می‌خوای؟\nبه همون سرویس فعلیت اضافه می‌شه.", rows)
         return
     if data.startswith("topupgb:"):
-        _, oid, gb = data.split(":")
-        gb = int(gb)
+        try:
+            _, oid, gb = data.split(":")
+            gb = int(gb)
+        except (ValueError, IndexError):
+            main_menu(conn, chat_id, user["id"])
+            return
         if gb not in (10, 20, 50, 100):
             send(chat_id, "حجم انتخابی معتبر نیست.")
             return
         original = conn.execute(
             "SELECT * FROM orders WHERE id=? AND telegram_id=? AND status='delivered' "
-            "AND kind NOT IN ('renewal','wallet_charge')",
+            "AND kind NOT IN ('renewal','wallet_charge') "
+            "AND client_email IS NOT NULL AND client_email!=''",
             (int(oid), user["id"])).fetchone()
         if not original or (original["expires_at"] and original["expires_at"] <= int(time.time())):
             send(chat_id, "این سرویس منقضی شده؛ اول تمدیدش کن.")
+            return
+        if too_many_open_orders(conn, user["id"]):
+            send(chat_id, "سفارش باز زیادی داری؛ اول آن‌ها را لغو یا کامل کن.")
+            main_menu(conn, chat_id, user["id"])
             return
         try:
             price = int(float(get_setting(conn, "price_per_gb") or 0))
@@ -4934,7 +5431,9 @@ def handle_callback(conn, cb):
             return
         pid = f"topup{gb}"
         conn.execute("INSERT INTO plans(id,title,gb,days,price,category) VALUES(?,?,?,0,?,'حجم اضافه') "
-                     "ON CONFLICT(id) DO UPDATE SET price=excluded.price",
+                     "ON CONFLICT(id) DO UPDATE SET price=excluded.price, "
+                     "gb=excluded.gb, days=0, title=excluded.title, "
+                     "category='حجم اضافه'",
                      (pid, f"حجم اضافه {gb} گیگ", gb, gb * price))
         cur = conn.execute("INSERT INTO orders(telegram_id,plan_id,amount,status,kind,renew_of,created_at,updated_at) "
                            "VALUES(?,?,?,'checkout','renewal',?,?,?)",
@@ -4969,7 +5468,11 @@ def handle_callback(conn, cb):
             main_menu(conn, chat_id, user["id"])
         return
     if data.startswith("paycrypto:"):
-        _, oid, key = data.split(":", 2)
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            main_menu(conn, chat_id, user["id"])
+            return
+        _, oid, key = parts
         order = conn.execute("SELECT * FROM orders WHERE id=? AND telegram_id=?",
                              (int(oid), user["id"])).fetchone()
         wallet = crypto_addr(conn, key)
@@ -5016,7 +5519,7 @@ def handle_callback(conn, cb):
             send(chat_id, "کد تخفیف را بفرست:", [[btn("⬅️ بازگشت", "home")]])
         elif action == "pay_stars" and (order["amount"] or 0) > 0:
             send_stars_invoice(chat_id, order["amount"], f"order:{order['id']}",
-                               "خرید اشتراک آی‌پروکسی")
+                               "خرید اشتراک")
         elif action == "qty":
             set_admin_action(conn, user["id"], f"qty:{order['id']}")
             send(chat_id, "تعداد کانفیگ را بفرست (۱ تا ۲۰):", [[btn("⬅️ بازگشت", "home")]])
@@ -5127,12 +5630,16 @@ def handle_callback(conn, cb):
         if not is_admin(user["id"]):
             send(chat_id, "دسترسی ندارید.")
             return
-        handle_admin_callback(conn, chat_id, user["id"], data)
+        try:
+            handle_admin_callback(conn, chat_id, user["id"], data)
+        except (ValueError, IndexError):
+            # Stale button from an older version with a malformed id.
+            admin_menu(conn, chat_id)
     elif data == "buy":
         if not channel_gate(conn, chat_id, user["id"]):
             return
         lang = user_lang(conn, user["id"])
-        rows = [[btn(plan_text(p, lang), f"plan:{pid}")] for pid, p in get_plans(conn).items() if p.get("category") not in ("سرویس دلخواه", "حجم اضافه")]
+        rows = [[btn(plan_text(p, lang), f"plan:{pid}")] for pid, p in list(get_plans(conn).items())[:90] if p.get("category") not in ("سرویس دلخواه", "حجم اضافه") and plan_panel_available(conn, p)]
         rows.append([btn(STRINGS[lang]["back"], "home")])
         send(chat_id, STRINGS[lang]["choose_plan"], rows)
     elif data == "home":
@@ -5198,6 +5705,15 @@ def handle_callback(conn, cb):
             send(chat_id, "این سفارش قبلاً بررسی شده است.")
             return
         if action == "reject":
+            payment_ref = order["payment_ref"] or ""
+            if payment_ref and not payment_ref.startswith("stars:"):
+                # Paid through the online gateway and delivery failed:
+                # rejecting would keep the money with no service and
+                # no refund path. Admin must retry approval instead.
+                send(chat_id, f"⚠️ سفارش #{order['id']} از درگاه آنلاین پرداخت شده "
+                              f"(کد پیگیری {payment_ref})؛ رد کردنش ممکن نیست. "
+                              "مشکل تحویل را رفع کن و دوباره تأییدش کن.")
+                return
             cur = conn.execute(
                 "UPDATE orders SET status='rejected', updated_at=? WHERE id=? AND status IN ('pending_approval','approved')",
                 (int(time.time()), order["id"]))
@@ -5205,6 +5721,9 @@ def handle_callback(conn, cb):
             if cur.rowcount == 0:
                 send(chat_id, "این سفارش قبلاً بررسی شده است.")
                 return
+            if payment_ref.startswith("stars:"):
+                # Stars-paid but undeliverable: rejecting must refund.
+                refund_stars(order["telegram_id"], payment_ref[6:])
             try:
                 send(order["telegram_id"], f"❌ پرداخت سفارش #{order['id']} تأیید نشد. برای پیگیری با پشتیبانی در تماس باشید.")
                 main_menu(conn, order["telegram_id"], order["telegram_id"])
@@ -5214,6 +5733,12 @@ def handle_callback(conn, cb):
                 send(chat_id, f"سفارش #{order['id']} رد شد.")
             return
         if order["kind"] == "wallet_charge":
+            if not order["amount"] or order["amount"] <= 0:
+                send(chat_id, f"⚠️ مبلغ شارژ سفارش #{order['id']} معتبر نیست؛ تأیید ممکن نیست.")
+                return
+            if not user_row(conn, order["telegram_id"]):
+                send(chat_id, f"⚠️ مشتری سفارش #{order['id']} پیدا نشد؛ تأیید ممکن نیست.")
+                return
             cur = conn.execute(
                 "UPDATE orders SET status='delivered', updated_at=? WHERE id=? AND status IN ('pending_approval','approved')",
                 (int(time.time()), order["id"]))
@@ -5288,7 +5813,7 @@ def main(argv=None):
         tg("setMyCommands", commands=BOT_COMMANDS)
     except Exception as exc:
         print(f"setMyCommands failed: {exc}", file=sys.stderr)
-    offset = int(get_state(conn, "offset", "0") or 0)
+    offset = _state_int(conn, "offset")
     deadline = time.time() + args.run_seconds if args.run_seconds else None
     print(f"sales bot polling started; panel configured: {Panel(conn).configured}")
     while True:
@@ -5299,12 +5824,20 @@ def main(argv=None):
             poll_timeout = 50
             if deadline:
                 poll_timeout = max(1, min(50, int(deadline - time.time())))
-            expiry_warnings(conn)
-            daily_report(conn)
-            nightly_backup(conn)
-            panel_health(conn)
-            cleanup_expired(conn)
-            expire_stale_orders(conn)
+            # Each periodic task isolated: one failing task (corrupt
+            # state, locked DB, panel error) must not block polling
+            # and swallow every customer update in a retry loop.
+            for _task in (expiry_warnings, daily_report, nightly_backup,
+                          panel_health, cleanup_expired, expire_stale_orders):
+                try:
+                    _task(conn)
+                except Exception as exc:
+                    print(f"periodic {_task.__name__} failed: {exc}",
+                          file=sys.stderr)
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
             updates = tg("getUpdates", offset=offset, timeout=poll_timeout,
                          allowed_updates=["message", "callback_query", "pre_checkout_query"])
             for update in updates:
