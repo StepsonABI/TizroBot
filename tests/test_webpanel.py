@@ -849,6 +849,13 @@ class WebPanelTests(unittest.TestCase):
         _, headers, _ = self.request_raw("POST", "/system/restore", body,
                                          cookie=cookie, content_type=ctype)
         self.assertNotIn("err=1", headers["Location"])
+        # Restore rotates the session: old cookie is dead, new one issued.
+        self.assertIn("Set-Cookie", headers)
+        new_cookie = headers["Set-Cookie"].split(";")[0]
+        self.assertNotEqual(new_cookie, cookie)
+        status, headers2, _ = self.request("GET", "/", cookie=cookie)
+        self.assertEqual(headers2["Location"], "/login")
+        cookie = new_cookie
         conn = bot.db()
         try:
             self.assertEqual(bot.get_setting(conn, "shop_name"), "BackupShop")
@@ -890,6 +897,377 @@ class WebPanelTests(unittest.TestCase):
         finally:
             conn.close()
 
+    # ------------------------------------------------ audit regressions
+    # Named test_zzz_* so they run after the restore test above; each
+    # sets up (and cleans up) its own rows/settings.
+    def test_zzz_blank_settings_fields_clear_and_required_rejected(self):
+        cookie = self.login()
+        self._set(crypto_ton="UQWallet", card_number="6037991234567890",
+                  public_base_url="https://shop.example.com")
+        _, headers, _ = self.post(cookie, "/settings/save", {
+            "crypto_ton": "", "card_number": "", "public_base_url": ""})
+        self.assertNotIn("err=1", headers["Location"])
+        conn = bot.db()
+        try:
+            self.assertEqual(bot.crypto_addr(conn, "ton"), "")
+            self.assertEqual(bot.get_setting(conn, "card_number"), "")
+            self.assertEqual(bot.get_setting(conn, "public_base_url"), "")
+        finally:
+            conn.close()
+        # A blank required numeric must reject, not silently keep the old.
+        _, headers, _ = self.post(cookie, "/settings/save",
+                                  {"trial_gb": "", "shop_name": "Nope"})
+        self.assertIn("err=1", headers["Location"])
+        self.assertNotEqual(
+            self.db_one("SELECT value FROM settings WHERE key='shop_name'")[0],
+            "Nope")
+        # Userinfo / bad port in the public URL are rejected.
+        for bad in ("https://user:pass@shop.example.com",
+                    "https://shop.example.com:99999"):
+            with self.assertRaises(ValueError):
+                webpanel.Handler._settings_form_values(
+                    {"public_base_url": bad})
+
+    def test_zzz_csp_nonce_and_data_confirm(self):
+        cookie = self.login()
+        _, headers, body = self.request("GET", "/plans", cookie=cookie)
+        self.assertNotIn("onsubmit", body)
+        self.assertIn("data-confirm=", body)
+        csp = headers["Content-Security-Policy"]
+        self.assertIn("script-src 'nonce-", csp)
+        nonce = csp.split("script-src 'nonce-")[1].split("'")[0]
+        self.assertIn(f'<script nonce="{nonce}">', body)
+        self.assertNotIn(webpanel.CSP_NONCE_PLACEHOLDER, body)
+        # Mini App inline script is nonce-authorized, not unsafe-inline.
+        self._set(miniapp_enabled="1")
+        _, headers, body = self.request("GET", "/app")
+        self.assertNotIn("unsafe-inline' https://telegram.org",
+                         headers["Content-Security-Policy"])
+        self.assertIn("script-src 'nonce-", headers["Content-Security-Policy"])
+        self.assertNotIn(webpanel.CSP_NONCE_PLACEHOLDER, body)
+
+    def test_zzz_ban_reseller_toggles_and_admin_guard(self):
+        cookie = self.login()
+        conn = bot.db()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO users(telegram_id,balance,created_at,"
+                "banned,is_reseller) VALUES(990010,0,1700000000,2,2)")
+            conn.execute("UPDATE users SET banned=2,is_reseller=2 "
+                         "WHERE telegram_id=990010")
+            conn.execute(
+                "INSERT OR IGNORE INTO users(telegram_id,balance,created_at) "
+                "VALUES(1,0,1700000000)")  # ADMIN_ID=1 in tests
+            conn.commit()
+        finally:
+            conn.close()
+        # Legacy banned=2 unbans to 0 (was: SQL syntax error, then 2/-1).
+        _, headers, _ = self.post(cookie, "/customer/ban", {"id": "990010"})
+        self.assertNotIn("err=1", headers["Location"])
+        self.assertEqual(self.db_one(
+            "SELECT banned FROM users WHERE telegram_id=990010")[0], 0)
+        self.post(cookie, "/customer/reseller", {"id": "990010"})
+        self.assertEqual(self.db_one(
+            "SELECT is_reseller FROM users WHERE telegram_id=990010")[0], 0)
+        _, headers, _ = self.post(cookie, "/customer/ban", {"id": "1"})
+        self.assertIn("err=1", headers["Location"])
+        _, headers, _ = self.post(cookie, "/customer/delete",
+                                  {"id": "1", "confirm_id": "1"})
+        self.assertIn("err=1", headers["Location"])
+        self.assertIsNotNone(self.db_one(
+            "SELECT 1 FROM users WHERE telegram_id=1"))
+
+    def test_zzz_back_url_and_rate_limit_bounds(self):
+        handler = webpanel.Handler.__new__(webpanel.Handler)
+        handler.headers = {}
+        self.assertEqual(handler.back_url({"back": "/\\evil.com"}), "/")
+        self.assertEqual(handler.back_url({"back": "//evil.com"}), "/")
+        self.assertEqual(handler.back_url({"back": "/customers?q=x"}),
+                         "/customers?q=x")
+        quoted = handler.back_url({"back": "/مشتری"})
+        quoted.encode("latin-1")  # must be header-safe
+        self.assertTrue(quoted.startswith("/%"))
+        # Over-limit hits are not recorded (list cannot grow with attack).
+        handler.client_ip = lambda: "203.0.113.9"
+        webpanel.PUBLIC_HITS.pop(("t", "203.0.113.9"), None)
+        results = [handler.rate_limited("t", 3) for _ in range(10)]
+        self.assertEqual(results, [False, False, False] + [True] * 7)
+        self.assertEqual(len(webpanel.PUBLIC_HITS[("t", "203.0.113.9")]), 3)
+        # PBKDF2 in-flight cap.
+        ip = "203.0.113.10"
+        self.assertTrue(all(webpanel.password_inflight_acquire(ip)
+                            for _ in range(3)))
+        self.assertFalse(webpanel.password_inflight_acquire(ip))
+        for _ in range(3):
+            webpanel.password_inflight_release(ip)
+        self.assertNotIn(ip, webpanel.PASSWORD_INFLIGHT)
+
+    def test_zzz_service_adjust_unlimited_and_delete_delivering(self):
+        order_id = self._make_service(uid=990011, client_email="unl@example",
+                                      expires_at=None)
+        calls = []
+
+        class FakePanel:
+            configured = True
+
+            def extend_client(self, email, gb, expires, enable=True):
+                calls.append((email, gb, expires))
+
+            def set_enabled(self, email, enabled):
+                calls.append((email, enabled))
+        original = bot.get_panel_for_order
+        bot.get_panel_for_order = lambda conn, order: FakePanel()
+        conn = bot.db()
+        try:
+            # Volume-only adjust keeps NULL expiry; panel gets 0=unlimited.
+            webpanel.adjust_service(conn, order_id, 5, 0)
+            self.assertEqual(calls[-1], ("unl@example", 5, 0))
+            row = conn.execute("SELECT expires_at FROM orders WHERE id=?",
+                               (order_id,)).fetchone()
+            self.assertIsNone(row[0])
+            # Suspend with legacy suspended=2 normalizes instead of
+            # flipping the panel and then failing the DB update.
+            conn.execute("UPDATE orders SET suspended=2 WHERE id=?",
+                         (order_id,))
+            conn.commit()
+            webpanel.suspend_service(conn, order_id)
+            self.assertEqual(conn.execute(
+                "SELECT suspended FROM orders WHERE id=?",
+                (order_id,)).fetchone()[0], 0)
+            conn.execute("UPDATE orders SET status='delivering' WHERE id=?",
+                         (order_id,))
+            conn.commit()
+            with self.assertRaises(ValueError):
+                webpanel.delete_service(conn, order_id)
+        finally:
+            bot.get_panel_for_order = original
+            conn.execute("DELETE FROM orders WHERE id=?", (order_id,))
+            conn.commit()
+            conn.close()
+
+    def test_zzz_broadcast_audience_excludes_wallet_only(self):
+        conn = bot.db()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO users(telegram_id,balance,created_at) "
+                "VALUES(990012,0,1700000000)")
+            conn.execute(
+                "INSERT INTO orders(telegram_id,plan_id,amount,status,kind,"
+                "created_at,updated_at) VALUES(990012,'wallet',1000,"
+                "'delivered','wallet_charge',1700000000,1700000000)")
+            conn.commit()
+            self.assertNotIn(990012, webpanel.broadcast_ids(conn, "active"))
+            self.assertIn(990012, webpanel.broadcast_ids(conn, "no_service"))
+            self.assertEqual(webpanel.broadcast_count(conn, "all"),
+                             len(webpanel.broadcast_ids(conn, "all")))
+        finally:
+            conn.execute("DELETE FROM orders WHERE telegram_id=990012")
+            conn.execute("DELETE FROM users WHERE telegram_id=990012")
+            conn.commit()
+            conn.close()
+        # A DB failure at broadcast start must not wedge running=True.
+        original_db = bot.db
+        bot.db = lambda: (_ for _ in ()).throw(RuntimeError("db down"))
+        webpanel.BROADCAST["running"] = True
+        try:
+            webpanel.run_broadcast("hi", "all")
+        finally:
+            bot.db = original_db
+        self.assertFalse(webpanel.BROADCAST["running"])
+
+    def test_zzz_stock_used_config_not_resold_and_reserved_plan(self):
+        cookie = self.login()
+        self.post(cookie, "/plan/save", {
+            "id": "stockplan", "title": "S", "gb": "10", "days": "30",
+            "price": "1000", "category": "عمومی", "panel_id": "0"})
+        conn = bot.db()
+        try:
+            conn.execute(
+                "INSERT INTO manual_stock(plan_id,config,used) "
+                "VALUES('stockplan','vless://used',1)")
+            conn.commit()
+        finally:
+            conn.close()
+        _, headers, _ = self.post(cookie, "/plan/stock-add", {
+            "id": "stockplan", "configs": "vless://used\nvless://fresh"})
+        self.assertNotIn("err=1", headers["Location"])
+        self.assertEqual(self.db_one(
+            "SELECT COUNT(*) FROM manual_stock WHERE plan_id='stockplan' "
+            "AND used=0")[0], 1)
+        _, headers, _ = self.post(cookie, "/plan/save", {
+            "id": "trial", "title": "T", "gb": "1", "days": "1",
+            "price": "0", "category": "عمومی", "panel_id": "0"})
+        self.assertIn("err=1", headers["Location"])
+        self.post(cookie, "/plan/delete", {"id": "stockplan"})
+
+    def test_zzz_panel_delete_legacy_service_guard(self):
+        cookie = self.login()
+        self.post(cookie, "/panel/add", {
+            "name": "LegacyPanel", "url": "https://panel.example.com:2053",
+            "username": "a", "password": "x", "inbound_id": "2"})
+        panel_id = self.db_one(
+            "SELECT id FROM panels WHERE name='LegacyPanel'")[0]
+        self._set(default_panel_id=str(panel_id))
+        order_id = self._make_service(uid=990013,
+                                      client_email="legacy@example")
+        try:
+            _, headers, _ = self.post(cookie, "/panel/delete",
+                                      {"id": str(panel_id)})
+            self.assertIn("err=1", headers["Location"])  # panel_id=0 service
+            conn = bot.db()
+            try:
+                conn.execute("DELETE FROM orders WHERE id=?", (order_id,))
+                conn.commit()
+            finally:
+                conn.close()
+            _, headers, _ = self.post(cookie, "/panel/delete",
+                                      {"id": str(panel_id)})
+            self.assertNotIn("err=1", headers["Location"])
+        finally:
+            self._set(default_panel_id="")
+            conn = bot.db()
+            try:
+                conn.execute("DELETE FROM orders WHERE id=?", (order_id,))
+                conn.execute("DELETE FROM panels WHERE id=?", (panel_id,))
+                conn.commit()
+            finally:
+                conn.close()
+
+    def test_zzz_miniapp_payload_filters_and_placeholder(self):
+        import json
+        conn = bot.db()
+        try:
+            conn.execute(
+                "INSERT INTO panels(name,url,username,password,inbound_id,"
+                "active) VALUES('OffPanel','https://p.example.com','a','x',"
+                "2,0)")
+            off_id = conn.execute(
+                "SELECT id FROM panels WHERE name='OffPanel'").fetchone()[0]
+            for pid, panel_id in (("trial", 0), ("bad id!", 0),
+                                  ("pinnedoff", off_id), ("okplan", 0)):
+                conn.execute(
+                    "INSERT OR REPLACE INTO plans(id,title,gb,days,price,"
+                    "category,panel_id) VALUES(?,?,10,30,1000,'عمومی',?)",
+                    (pid, pid, panel_id))
+            conn.commit()
+            ids = [p["id"] for p in
+                   webpanel.public_plans_payload(conn)["plans"]]
+            self.assertIn("okplan", ids)
+            for hidden in ("trial", "bad id!", "pinnedoff"):
+                self.assertNotIn(hidden, ids)
+        finally:
+            conn.execute("DELETE FROM plans WHERE id IN "
+                         "('trial','bad id!','pinnedoff','okplan')")
+            conn.execute("DELETE FROM panels WHERE name='OffPanel'")
+            conn.commit()
+            conn.close()
+        # Shop name containing a placeholder literal stays literal and
+        # the inline CONFIG JSON still parses.
+        self._set(miniapp_enabled="1", shop_name="__CONFIG_JSON__")
+        try:
+            _, _, body = self.request("GET", "/app")
+            self.assertIn("<title>__CONFIG_JSON__</title>", body)
+            config = body.split("const CONFIG = ")[1].split(";")[0]
+            self.assertEqual(json.loads(config)["shop_name"],
+                             "__CONFIG_JSON__")
+        finally:
+            self._set(shop_name="BackupShop")
+        # /app is rate limited.
+        import time as _time
+        webpanel.PUBLIC_HITS[("app", "127.0.0.1")] = [_time.time()] * 120
+        try:
+            status, _, _ = self.request("GET", "/app")
+            self.assertEqual(status, 429)
+        finally:
+            webpanel.PUBLIC_HITS.pop(("app", "127.0.0.1"), None)
+
+    def test_zzz_zarinpal_malformed_amount_and_verify_shape(self):
+        conn = bot.db()
+        try:
+            webpanel.ensure_payment_columns(conn)
+            cur = conn.execute(
+                "INSERT INTO orders(telegram_id,plan_id,amount,status,kind,"
+                "payment_authority,created_at,updated_at) VALUES(990014,"
+                "'wallet','not-a-number','awaiting_receipt','wallet_charge',"
+                "'AUTH-BAD-AMOUNT',1700000000,1700000000)")
+            conn.commit()
+            order_id = cur.lastrowid
+            self._set(zarinpal_merchant_id="12345678-1234-1234-1234-"
+                      "123456789abc")
+            status, _ = webpanel.zarinpal_callback(
+                conn, {"Authority": ["AUTH-BAD-AMOUNT"], "Status": ["OK"]})
+            self.assertEqual(status, 200)  # failure page, not a 500
+            conn.execute("UPDATE orders SET amount=5000 WHERE id=?",
+                         (order_id,))
+            conn.commit()
+            original = webpanel.zarinpal_verify
+            webpanel.zarinpal_verify = lambda *a: ["not", "a", "dict"]
+            try:
+                status, _ = webpanel.zarinpal_callback(
+                    conn, {"Authority": ["AUTH-BAD-AMOUNT"],
+                           "Status": ["OK"]})
+            finally:
+                webpanel.zarinpal_verify = original
+            self.assertEqual(status, 200)
+            self.assertEqual(conn.execute(
+                "SELECT status FROM orders WHERE id=?",
+                (order_id,)).fetchone()[0], "awaiting_receipt")
+        finally:
+            conn.execute("DELETE FROM orders WHERE telegram_id=990014")
+            conn.commit()
+            conn.close()
+
+    def test_zzz_restore_rejects_typed_garbage(self):
+        import sqlite3 as _sqlite3
+        evil = Path(self.tmp) / "typed-evil.db"
+        evil_conn = _sqlite3.connect(evil)
+        try:
+            evil_conn.executescript(
+                "CREATE TABLE users(telegram_id INTEGER PRIMARY KEY);"
+                "CREATE TABLE orders(id INTEGER PRIMARY KEY,"
+                "telegram_id INTEGER,plan_id TEXT,amount INTEGER,"
+                "status TEXT);"
+                "CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT);"
+                "CREATE TABLE plans(id TEXT PRIMARY KEY,title TEXT,"
+                "gb REAL,days INTEGER,price INTEGER);"
+                "CREATE TABLE discounts(code TEXT PRIMARY KEY,"
+                "percent INTEGER,max_uses INTEGER,used INTEGER,"
+                "active INTEGER);"
+                "INSERT INTO discounts VALUES('EVIL','x<script>',0,0,1);")
+            evil_conn.commit()
+        finally:
+            evil_conn.close()
+        conn = bot.db()
+        try:
+            with self.assertRaises(ValueError):
+                webpanel.restore_backup(conn, evil.read_bytes())
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM discounts WHERE code='EVIL'").fetchone())
+        finally:
+            conn.close()
+
+    def test_zzz_code_autogen_collision_retry(self):
+        cookie = self.login()
+        conn = bot.db()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO discounts(code,percent,max_uses,used,"
+                "active) VALUES('V2AAAAAAAA',10,0,0,1)")
+            conn.commit()
+        finally:
+            conn.close()
+        values = iter(["aaaaaaaa", "bbbbbbbb"])
+        original = webpanel.secrets.token_hex
+        webpanel.secrets.token_hex = lambda n: next(values)
+        try:
+            _, headers, _ = self.post(cookie, "/code/add", {
+                "kind": "discount", "code": "", "value": "5",
+                "max_uses": "0"})
+        finally:
+            webpanel.secrets.token_hex = original
+        self.assertNotIn("err=1", headers["Location"])
+        self.assertIsNotNone(self.db_one(
+            "SELECT 1 FROM discounts WHERE code='V2BBBBBBBB'"))
 
 
 if __name__ == "__main__":

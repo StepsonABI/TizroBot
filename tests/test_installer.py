@@ -24,10 +24,14 @@ NGINX_ENABLED_DIR="{tmp}/nginx/sites-enabled"
 NGINX_CONF_DIR="{tmp}/nginx/conf.d"
 CLI_BIN="{tmp}/usr/local/bin/v2shop"
 SERVICE_USER="$(id -un)"
+ALLOW_TMP_LAYOUT=1
 HEALTH_TIMEOUT=3
 HEALTH_SETTLE=0
 LOG="{tmp}/calls.log"
 need_root() {{ return 0; }}
+ensure_service_user() {{ return 0; }}
+check_systemd() {{ return 0; }}
+install_packages() {{ return 0; }}
 journalctl() {{ echo "journalctl $*" >> "$LOG"; echo "fake log line"; }}
 systemctl() {{
   echo "systemctl $*" >> "$LOG"
@@ -456,6 +460,7 @@ EOF
             result = self.run_bash(
                 LAYOUT.format(tmp=tmp) + '''
                 : > "$SERVICE_FILE"; : > "$WEB_SERVICE_FILE"
+                : > "$APP_DIR/bot.py"
                 printf 'WEBPANEL_PORT=8765\\n' > "$ENV_FILE"
                 curl() { printf '200'; }
                 do_start
@@ -598,8 +603,9 @@ EOF
             make_app(app)
             result = self.run_bash(
                 LAYOUT.format(tmp=tmp) + '''
-                : > "$SERVICE_FILE"
-                printf 'BOT_TOKEN=123:secret\\nADMIN_USERNAME=old_admin\\n' > "$ENV_FILE"
+                : > "$SERVICE_FILE"; : > "$WEB_SERVICE_FILE"
+                printf 'BOT_TOKEN=123:secret\\nADMIN_USERNAME=old_admin\\nWEBPANEL_PORT=8765\\n' > "$ENV_FILE"
+                curl() { printf '200'; }
                 do_change_token_admin <<'EOF'
 2
 bad admin!
@@ -613,11 +619,15 @@ EOF
             self.assertIn("ADMIN_ID=123456789", result.stdout)
             self.assertIn("ADMIN_USERNAME=\n", result.stdout)
             self.assertIn("systemctl restart v2shop", result.stdout)
+            # Web panel imports bot.py: it must restart on token/admin
+            # change too, or it keeps sending with the old token.
+            self.assertIn("systemctl restart v2shop-web", result.stdout)
 
     def test_logs_argument_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = self.run_bash(
                 LAYOUT.format(tmp=tmp) + '''
+                : > "$SERVICE_FILE"
                 do_logs 25
                 set +e
                 do_logs abc
@@ -652,6 +662,233 @@ EOF
             modes = [ln for ln in result.stdout.splitlines()
                      if ln.strip() in ("600", "700", "755")]
             self.assertEqual(modes, ["700", "600", "700", "600", "700", "755"])
+
+    # ---------------------------------------------------------- audit fixes
+    def test_status_inactive_not_duplicated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + '''
+                : > "$SERVICE_FILE"
+                systemctl() {
+                  case "$1" in
+                    is-active) echo inactive; return 3;;
+                    is-enabled) echo disabled; return 1;;
+                    show) echo 0;;
+                    *) return 0;;
+                  esac
+                }
+                do_status
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("v2shop: inactive (enabled: disabled, PID: 0)",
+                          result.stdout)
+            self.assertNotIn("unknown", result.stdout)
+
+    def test_prompt_eof_aborts_instead_of_looping(self):
+        result = self.run_bash(
+            '''
+            source ./install.sh
+            set +e
+            ask_token </dev/null
+            echo "TOKEN_RC=$?"
+            ask_admin </dev/null
+            echo "ADMIN_RC=$?"
+            ask_web_password </dev/null
+            echo "PW_RC=$?"
+            ''')
+        self.assertIn("TOKEN_RC=1", result.stdout)
+        self.assertIn("ADMIN_RC=1", result.stdout)
+        self.assertIn("PW_RC=1", result.stdout)
+
+    def test_set_env_quotes_shop_name_with_spaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + '''
+                set_env SHOP_NAME 'My "Cool" Shop #1'
+                echo "SHOP=$(get_env SHOP_NAME)"
+                grep '^SHOP_NAME=' "$ENV_FILE"
+                set_env BOT_TOKEN "123:secret"
+                grep '^BOT_TOKEN=' "$ENV_FILE"
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('SHOP=My "Cool" Shop #1', result.stdout)
+            self.assertIn('SHOP_NAME="My \\"Cool\\" Shop #1"', result.stdout)
+            self.assertIn("BOT_TOKEN=123:secret", result.stdout)
+
+    def test_validate_layout_rejects_tmp_nested_and_spaces(self):
+        result = self.run_bash(
+            '''
+            source ./install.sh
+            ALLOW_TMP_LAYOUT=0
+            APP_DIR=/tmp/v2shop DATA_DIR=/var/lib/v2shop
+            ENV_DIR=/etc/v2shop ENV_FILE=/etc/v2shop/v2shop.env
+            BACKUP_DIR=/var/backups/v2shop
+            validate_layout || echo TMP_REJECTED
+            APP_DIR=/opt/v2shop DATA_DIR=/opt/v2shop/data
+            validate_layout || echo NESTED_REJECTED
+            DATA_DIR=/var/lib/v2shop APP_DIR="/opt/my shop"
+            validate_layout || echo SPACE_REJECTED
+            APP_DIR=/opt/v2shop
+            validate_layout && echo DEFAULT_OK
+            ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for marker in ["TMP_REJECTED", "NESTED_REJECTED",
+                       "SPACE_REJECTED", "DEFAULT_OK"]:
+            self.assertIn(marker, result.stdout)
+
+    def test_ensure_service_user_group_and_root_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_bash(
+                f'''
+                source ./install.sh
+                DATA_DIR="{tmp}/data"
+                SERVICE_USER=v2shop
+                id() {{ return 0; }}
+                getent() {{ return 2; }}
+                groupadd() {{ echo "groupadd $*"; }}
+                ensure_service_user && echo ENSURE_OK
+                SERVICE_USER=root
+                ensure_service_user || echo ROOT_REFUSED
+                ''')
+            self.assertIn("groupadd --system v2shop", result.stdout)
+            self.assertIn("ENSURE_OK", result.stdout)
+            self.assertIn("ROOT_REFUSED", result.stdout)
+
+    def test_cleanup_fetch_tmp_marker_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clone = Path(tmp) / "tmp.abc" / "V2Shop"
+            clone.mkdir(parents=True)
+            (clone.parent / ".v2shop-fetch").write_text("", encoding="utf-8")
+            mine = Path(tmp) / "home" / "V2Shop"
+            mine.mkdir(parents=True)
+            result = self.run_bash(
+                f'''
+                source ./install.sh
+                cleanup_fetch_tmp "{clone}"
+                cleanup_fetch_tmp "{mine}"
+                echo DONE
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(clone.parent.exists())
+            self.assertTrue(mine.exists())
+
+    def test_backup_archive_rejects_setuid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            evil = Path(tmp) / "evil.tar.gz"
+            with tarfile.open(evil, "w:gz") as tf:
+                info = tarfile.TarInfo("var/lib/v2shop/bot.db")
+                data = b"x"
+                info.size = len(data)
+                info.mode = 0o4755
+                import io
+                tf.addfile(info, io.BytesIO(data))
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + f'''
+                set +e
+                validate_backup_archive "{evil}"
+                echo "RC=$?"
+                ''')
+            self.assertIn("RC=1", result.stdout)
+
+    def test_apply_webpanel_downgrades_stale_https_and_restarts_bot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "opt/v2shop"
+            make_app(app)
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + '''
+                : > "$SERVICE_FILE"
+                printf 'WEBPANEL_PASSWORD_HASH=pbkdf2_sha256$1$a$b\\nWEBPANEL_DOMAIN=panel.example.com\\nWEBPANEL_PORT=8765\\nWEBPANEL_HTTPS=1\\nWEBPANEL_COOKIE_SECURE=1\\nPUBLIC_BASE_URL=https://panel.example.com\\n' > "$ENV_FILE"
+                install_nginx_certbot() { return 0; }
+                write_nginx_site() { echo "WRITE_SITE_HTTPS=$(get_env WEBPANEL_HTTPS)"; return 0; }
+                apply_webpanel_network "" no-https
+                echo "HTTPS=$(get_env WEBPANEL_HTTPS)"
+                echo "COOKIE=$(get_env WEBPANEL_COOKIE_SECURE)"
+                echo "BASE=[$(get_env PUBLIC_BASE_URL)]"
+                cat "$LOG"
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("WRITE_SITE_HTTPS=0", result.stdout)
+            self.assertIn("HTTPS=0", result.stdout)
+            self.assertIn("COOKIE=0", result.stdout)
+            self.assertIn("BASE=[]", result.stdout)
+            # Bot restarted so Mini App/Zarinpal env is re-read.
+            self.assertIn("systemctl restart v2shop", result.stdout)
+            self.assertIn("systemctl restart v2shop-web", result.stdout)
+
+    def test_https_site_valid_and_certbot_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert = Path(tmp) / "fullchain.pem"
+            cert.write_text("x", encoding="utf-8")
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + f'''
+                printf 'server {{ listen 443 ssl; ssl_certificate {cert}; }}\\n' \\
+                  > "$NGINX_AVAILABLE_DIR/v2shop.conf"
+                https_site_valid && echo HTTPS_VALID
+                rm "{cert}"
+                https_site_valid || echo HTTPS_INVALID_OK
+                certbot() {{ echo "* nginx"; echo "Description: nginx plugin"; }}
+                certbot_nginx_plugin_present && echo PLUGIN_OK
+                certbot() {{ echo "* standalone"; }}
+                certbot_nginx_plugin_present || echo PLUGIN_MISSING_OK
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for marker in ["HTTPS_VALID", "HTTPS_INVALID_OK",
+                           "PLUGIN_OK", "PLUGIN_MISSING_OK"]:
+                self.assertIn(marker, result.stdout)
+
+    def test_manager_lock_blocks_second_holder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_bash(
+                f'''
+                source ./install.sh
+                LOCK_FILE="{tmp}/manager.lock"
+                acquire_lock && echo LOCK1_OK
+                ( V2SHOP_LOCK_HELD=""; acquire_lock ) || echo LOCK2_BLOCKED
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("LOCK1_OK", result.stdout)
+            self.assertIn("LOCK2_BLOCKED", result.stdout)
+
+    def test_generated_units_unbuffered_and_atomic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + '''
+                write_service
+                write_web_service
+                cat "$SERVICE_FILE" "$WEB_SERVICE_FILE"
+                ls "$(dirname "$SERVICE_FILE")"
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.count("PYTHONUNBUFFERED=1"), 2)
+            self.assertEqual(result.stdout.count("LANG=C.UTF-8"), 2)
+            self.assertNotIn(".new.", result.stdout)
+            for name in ("v2shop.service", "v2shop-web.service"):
+                text = (ROOT / name).read_text(encoding="utf-8")
+                self.assertIn("PYTHONUNBUFFERED=1", text)
+
+    def test_restart_requires_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + '''
+                set +e
+                do_restart
+                echo "RC=$?"
+                cat "$LOG" 2>/dev/null || echo NO_CALLS
+                ''')
+            self.assertIn("RC=1", result.stdout)
+            self.assertNotIn("systemctl restart", result.stdout)
+
+    def test_audit_fix_markers(self):
+        text = (ROOT / "install.sh").read_text(encoding="utf-8")
+        for marker in ["safe.directory=$APP_DIR", "GIT_TERMINAL_PROMPT=0",
+                       "StrictHostKeyChecking=accept-new",
+                       "reset --hard", "cleanup_fetch_tmp",
+                       "https_site_valid", "certbot_nginx_plugin_present",
+                       "acquire_lock", "read_secret", "ALLOW_TMP_LAYOUT",
+                       "ca-certificates.crt", "import PIL, sqlite3, ssl",
+                       "LC_ALL=C ufw status",
+                       "set_env BOT_DB \"$DATA_DIR/bot.db\""]:
+            self.assertIn(marker, text)
 
     def test_ubuntu_optimization_markers(self):
         text = (ROOT / "install.sh").read_text(encoding="utf-8")

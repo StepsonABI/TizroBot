@@ -782,3 +782,306 @@ class AuditFixTests(unittest.TestCase):
             "SELECT options FROM menu_state WHERE telegram_id=5001").fetchone()
         mapping = json.loads(row["options"])
         self.assertEqual(mapping["⬅️ بازگشت"], "home")
+
+
+class DeepAuditTests(unittest.TestCase):
+    """Regression tests for the 2026-12-16 deep audit of bot.py."""
+
+    def setUp(self):
+        import tempfile
+        import time
+        self.time = time
+        self.old_db, self.old_tg = bot.DB_PATH, bot.tg
+        self.old_admins = set(bot.ADMIN_IDS)
+        bot.DB_PATH = Path(tempfile.mkdtemp()) / "test.db"
+        self.conn = bot.db()
+        self.calls = []
+        bot._RATE_HITS.clear()
+
+        def fake_tg(method, **kw):
+            self.calls.append((method, kw))
+            if method == "getChatMember":
+                return {"status": "restricted", "is_member": True}
+            return {"ok": True}
+
+        bot.tg = fake_tg
+        self.user = {"id": 5001, "first_name": "t", "username": "tester"}
+        bot.remember_user(self.conn, self.user)
+        self.calls.clear()
+
+    def tearDown(self):
+        bot.DB_PATH, bot.tg = self.old_db, self.old_tg
+        bot.ADMIN_IDS.clear()
+        bot.ADMIN_IDS.update(self.old_admins)
+        bot._RATE_HITS.clear()
+
+    def texts(self):
+        return [kw.get("text", "") for _, kw in self.calls]
+
+    def make_order(self, uid=5001, amount=100000, status="checkout",
+                   kind="purchase", **fields):
+        plan_id = next(iter(bot.get_plans(self.conn)))
+        now = int(self.time.time())
+        cur = self.conn.execute(
+            "INSERT INTO orders(telegram_id,plan_id,amount,status,kind,"
+            "created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            (uid, plan_id, amount, status, kind, now, now))
+        for key, value in fields.items():
+            self.conn.execute(f"UPDATE orders SET {key}=? WHERE id=?",
+                              (value, cur.lastrowid))
+        self.conn.commit()
+        return self.conn.execute("SELECT * FROM orders WHERE id=?",
+                                 (cur.lastrowid,)).fetchone()
+
+    def message(self, text=None, user=None, **extra):
+        user = user or self.user
+        msg = {"from": user, "chat": {"id": user["id"], "type": "private"}}
+        if text is not None:
+            msg["text"] = text
+        msg.update(extra)
+        bot.handle_message(self.conn, msg)
+
+    def callback(self, data, user=None, chat_id=None):
+        user = user or self.user
+        bot.handle_callback(self.conn, {
+            "id": "cb", "from": user,
+            "message": {"chat": {"id": chat_id or user["id"]}}, "data": data})
+
+    def test_crypto_deleted_address_does_not_revive(self):
+        bot.set_setting(self.conn, "crypto_wallet", "LEGACYADDR")
+        self.assertEqual(bot.crypto_addr(self.conn, "usdt_trc20"), "LEGACYADDR")
+        bot.set_setting(self.conn, "crypto_usdt_trc20", "")
+        self.assertEqual(bot.crypto_addr(self.conn, "usdt_trc20"), "")
+
+    def test_channel_gate_restricted_member_passes(self):
+        bot.set_setting(self.conn, "channel_username", "mychannel")
+        self.assertTrue(bot.channel_gate(self.conn, 5001, 5001))
+
+    def test_card_number_persian_digits_stored_ascii(self):
+        bot.handle_admin_input(self.conn, 9001, 9001, "card_number",
+                               "۶۰۳۷۹۹۱۲۳۴۵۶۷۸۹۰")
+        self.assertEqual(bot.get_setting(self.conn, "card_number"),
+                         "6037991234567890")
+
+    def test_discount_readd_clears_owner(self):
+        self.conn.execute(
+            "INSERT INTO discounts(code,percent,max_uses,used,active,owner_id) "
+            "VALUES('RENEWX',10,1,0,1,5001)")
+        self.conn.commit()
+        bot.handle_admin_input(self.conn, 9001, 9001, "discount_add",
+                               "RENEWX | 20 | 5")
+        row = self.conn.execute(
+            "SELECT owner_id,percent FROM discounts WHERE code='RENEWX'").fetchone()
+        self.assertIsNone(row["owner_id"])
+        self.assertEqual(row["percent"], 20)
+
+    def test_rename_missing_service_no_false_success(self):
+        bot.handle_user_input(self.conn, 5001, self.user, "rename:999", "اسم جدید")
+        self.assertFalse(any("تغییر کرد ✅" in t for t in self.texts()))
+
+    def test_config_name_does_not_leak_other_checkout(self):
+        bot.remember_user(self.conn, {"id": 6002, "first_name": "o"})
+        order = self.make_order(uid=6002, discount_code="SECRET10")
+        bot.handle_user_input(self.conn, 5001, self.user,
+                              f"config_name:{order['id']}", "اسم")
+        self.assertFalse(any("SECRET10" in t for t in self.texts()))
+        self.assertFalse(any(f"سفارش #{order['id']}" in t for t in self.texts()))
+
+    def test_stars_wallet_replay_credits_once(self):
+        bot.set_setting(self.conn, "stars_rate", "1000")
+        payment = {"currency": "XTR", "total_amount": 10,
+                   "invoice_payload": "wallet:5001:10000",
+                   "telegram_payment_charge_id": "CH_WALLET_1"}
+        self.message(successful_payment=payment)
+        self.message(successful_payment=payment)
+        self.assertEqual(bot.user_row(self.conn, 5001)["balance"], 10000)
+
+    def test_stars_order_replay_never_refunds_delivered(self):
+        order = self.make_order(status="delivered", payment_ref="stars:CH_ORD_1")
+        payment = {"currency": "XTR", "total_amount": 23,
+                   "invoice_payload": f"order:{order['id']}",
+                   "telegram_payment_charge_id": "CH_ORD_1"}
+        self.message(successful_payment=payment)
+        self.assertFalse(any(m == "refundStarPayment" for m, _ in self.calls))
+
+    def test_reject_gateway_paid_order_blocked(self):
+        bot.ADMIN_IDS.add(9001)
+        order = self.make_order(status="pending_approval", payment_ref="987654")
+        self.callback(f"reject:{order['id']}",
+                      user={"id": 9001, "first_name": "a"})
+        status = self.conn.execute("SELECT status FROM orders WHERE id=?",
+                                   (order["id"],)).fetchone()["status"]
+        self.assertEqual(status, "pending_approval")
+
+    def test_manual_stock_service_cannot_renew_or_topup(self):
+        order = self.make_order(status="delivered", client_email="",
+                                expires_at=int(self.time.time()) + 86400)
+        self.callback(f"renew:{order['id']}")
+        self.assertTrue(any("پیدا نشد" in t for t in self.texts()))
+        self.calls.clear()
+        bot.set_setting(self.conn, "price_per_gb", "5000")
+        before = self.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        self.callback(f"topupgb:{order['id']}:10")
+        after = self.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        self.assertEqual(before, after)
+
+    def test_plain_text_after_home_is_not_a_receipt(self):
+        order = self.make_order(status="awaiting_receipt")
+        self.conn.execute(
+            "INSERT INTO menu_state(telegram_id,options,updated_at) VALUES(?,?,?)",
+            (5001, json.dumps({"⬅️ بازگشت": "home"}), int(self.time.time())))
+        self.conn.commit()
+        self.message("سلام")
+        status = self.conn.execute("SELECT status FROM orders WHERE id=?",
+                                   (order["id"],)).fetchone()["status"]
+        self.assertEqual(status, "awaiting_receipt")
+        # On the payment screen the same text IS the receipt note.
+        self.conn.execute(
+            "UPDATE menu_state SET options=? WHERE telegram_id=5001",
+            (json.dumps({"❌ لغو سفارش": f"cancel_order:{order['id']}"}),))
+        self.conn.commit()
+        self.message("پرداخت کردم")
+        status = self.conn.execute("SELECT status FROM orders WHERE id=?",
+                                   (order["id"],)).fetchone()["status"]
+        self.assertEqual(status, "pending_approval")
+
+    def test_stamp_receipt_label_survives_full_caption(self):
+        cb = {"message": {"message_id": 7, "caption": "x" * 1000}}
+        self.assertTrue(bot.stamp_receipt(cb, -100, "✅ تأیید و تحویل شد"))
+        caption = self.calls[-1][1]["caption"]
+        self.assertLessEqual(len(caption), 1000)
+        self.assertTrue(caption.endswith("✅ تأیید و تحویل شد"))
+
+    def test_config_link_reality_servernames_xhttp_ipv6(self):
+        inbound = {"protocol": "vless", "port": 443,
+                   "streamSettings": json.dumps({
+                       "network": "tcp", "security": "reality",
+                       "realitySettings": {
+                           "serverNames": ["www.example.com"],
+                           "shortIds": ["", "ab12"],
+                           "settings": {"publicKey": "PUB"}}})}
+        client = {"id": "11111111-2222-3333-4444-555555555555", "password": "x"}
+        link = bot.build_config_link(inbound, client, "2001:db8::1", "u 1")
+        self.assertIn("@[2001:db8::1]:443", link)
+        self.assertIn("sni=www.example.com", link)
+        self.assertIn("sid=ab12", link)
+        inbound2 = {"protocol": "vless", "port": 8443,
+                    "streamSettings": json.dumps({
+                        "network": "xhttp", "security": "tls",
+                        "xhttpSettings": {"path": "/xh", "host": "cdn.example.com",
+                                          "mode": "auto"},
+                        "tlsSettings": {"serverName": "cdn.example.com"}})}
+        link2 = bot.build_config_link(inbound2, client, "vpn.example.com", "u2")
+        self.assertIn("path=%2Fxh", link2)
+        self.assertIn("host=cdn.example.com", link2)
+        self.assertIn("mode=auto", link2)
+
+    def test_extend_client_searches_extra_inbound_keeps_unlimited(self):
+        panel = bot.Panel.__new__(bot.Panel)
+        panel.inbound_id, panel.extra_inbound_ids = 1, [2]
+        client = {"id": "uuid-1", "email": "svc", "totalGB": 0,
+                  "expiryTime": 0, "enable": True}
+
+        def fake_get_inbound(target=None):
+            clients = [client] if target == 2 else []
+            return {"settings": json.dumps({"clients": clients})}
+
+        captured = {}
+
+        def fake_request(method, path, payload=None):
+            captured["path"], captured["payload"] = path, payload
+            return {"success": True}
+
+        panel.get_inbound, panel._request = fake_get_inbound, fake_request
+        panel.login = lambda: None
+        self.assertTrue(panel.extend_client(
+            "svc", 50, int(self.time.time()) + 86400, inbound_id=1))
+        self.assertEqual(captured["payload"]["totalGB"], 0)
+
+    def test_add_client_deleted_extra_inbound_still_delivers(self):
+        panel = bot.Panel.__new__(bot.Panel)
+        panel.base = "https://vpn.example.com"
+        panel.config_host, panel.sub_base = "vpn.example.com", ""
+        panel.inbound_id, panel.extra_inbound_ids = 1, [99]
+        panel.limit_ip, panel.shop_name = 0, "V2Shop"
+        panel.login = lambda: None
+
+        def fake_get_inbound(target=None):
+            if target == 99:
+                raise RuntimeError("inbound gone")
+            return {"protocol": "vless", "port": 443, "remark": "main",
+                    "streamSettings": json.dumps(
+                        {"network": "tcp", "security": "none"})}
+
+        captured = {}
+
+        def fake_request(method, path, payload=None):
+            captured["payload"] = payload
+            return {"success": True}
+
+        panel.get_inbound, panel._request = fake_get_inbound, fake_request
+        link, sub = panel.add_client("svc", 10, 30, 5001)
+        self.assertTrue(link.startswith("vless://"))
+        self.assertEqual(captured["payload"]["inboundIds"], [1])
+
+    def test_corrupt_periodic_state_does_not_crash(self):
+        bot.set_state(self.conn, "last_stale_expire", "junk")
+        self.assertIsInstance(bot.expire_stale_orders(self.conn), int)
+        bot.set_state(self.conn, "last_cleanup", "junk")
+        bot.cleanup_expired(self.conn)  # must not raise
+
+    def test_long_welcome_text_main_menu_ok(self):
+        bot.set_setting(self.conn, "welcome_text", "x" * 6000)
+        bot.main_menu(self.conn, 5001, 5001)
+        self.assertTrue(all(len(t) <= 4096 for t in self.texts()))
+
+    def test_group_callback_cannot_open_admin_screen(self):
+        bot.ADMIN_IDS.add(9001)
+        self.callback("admin", user={"id": 9001, "first_name": "a"},
+                      chat_id=-100123)
+        self.assertFalse(any("تنظیمات مدیریت" in t for t in self.texts()))
+
+    def test_wallet_transfer_respects_disabled_wallet(self):
+        bot.set_setting(self.conn, "wallet_enabled", "0")
+        self.conn.execute("UPDATE users SET balance=100000 WHERE telegram_id=5001")
+        bot.remember_user(self.conn, {"id": 6002, "first_name": "o"})
+        self.conn.commit()
+        bot.handle_user_input(self.conn, 5001, self.user,
+                              "wallet_transfer", "6002 50000")
+        self.assertEqual(bot.user_row(self.conn, 5001)["balance"], 100000)
+
+    def test_custom_service_plan_ids_unique(self):
+        bot.set_setting(self.conn, "price_per_gb", "5000")
+        bot.handle_user_input(self.conn, 5001, self.user,
+                              "custom_service", "سرویس من | 50 | 30 | 2")
+        bot.handle_user_input(self.conn, 5001, self.user,
+                              "custom_service", "سرویس من | 50 | 30 | 2")
+        plan_ids = [r[0] for r in self.conn.execute(
+            "SELECT plan_id FROM orders WHERE plan_id LIKE 'custom_%'")]
+        self.assertEqual(len(plan_ids), 2)
+        self.assertNotEqual(plan_ids[0], plan_ids[1])
+
+    def test_report_event_returns_false_on_failure(self):
+        bot.set_setting(self.conn, "report_chat_id", "-100123")
+        bot.tg = lambda method, **kw: (_ for _ in ()).throw(RuntimeError("down"))
+        self.assertFalse(bot.report_event(self.conn, "x", category="daily"))
+
+    def test_restore_rejects_wrong_columns(self):
+        import sqlite3
+        import tempfile
+        bad = Path(tempfile.mkdtemp()) / "bad.db"
+        src = sqlite3.connect(bad)
+        src.executescript(
+            "CREATE TABLE users(x); CREATE TABLE orders(x);"
+            "CREATE TABLE settings(x); CREATE TABLE plans(x);"
+            "CREATE TABLE state(x);")
+        src.commit()
+        src.close()
+        with self.assertRaises(ValueError):
+            bot.restore_db_backup(self.conn, bad)
+        self.assertIsNotNone(bot.user_row(self.conn, 5001))
+
+    def test_send_long_chunks_within_limit(self):
+        bot.send_long(5001, "\n".join("vless://" + "a" * 300 for _ in range(20)))
+        self.assertGreater(len(self.calls), 1)
+        self.assertTrue(all(len(t) <= 4096 for t in self.texts()))
