@@ -1085,3 +1085,19 @@ class DeepAuditTests(unittest.TestCase):
         bot.send_long(5001, "\n".join("vless://" + "a" * 300 for _ in range(20)))
         self.assertGreater(len(self.calls), 1)
         self.assertTrue(all(len(t) <= 4096 for t in self.texts()))
+
+
+class Python38CompatTests(unittest.TestCase):
+    def test_no_same_quote_inside_fstring(self):
+        # Ubuntu 20.04 ships Python 3.8, where reusing the f-string's
+        # quote character inside a replacement field is a SyntaxError
+        # (only relaxed in 3.12). The installer compiles bot.py with
+        # the server python3, so this broke install on 20.04 entirely.
+        import re
+        root = Path(__file__).resolve().parents[1]
+        for name in ("bot.py", "webpanel.py"):
+            src = (root / name).read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r'f"[^"\n]*\{[^}\n]*"', src),
+                              f"{name}: double quote inside f\"...\"")
+            self.assertIsNone(re.search(r"f'[^'\n]*\{[^}\n]*'", src),
+                              f"{name}: single quote inside f'...'")

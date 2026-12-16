@@ -25,6 +25,7 @@ NGINX_CONF_DIR="{tmp}/nginx/conf.d"
 CLI_BIN="{tmp}/usr/local/bin/v2shop"
 SERVICE_USER="$(id -un)"
 ALLOW_TMP_LAYOUT=1
+SANDBOX_MODE=on
 HEALTH_TIMEOUT=3
 HEALTH_SETTLE=0
 LOG="{tmp}/calls.log"
@@ -865,6 +866,26 @@ EOF
             for name in ("v2shop.service", "v2shop-web.service"):
                 text = (ROOT / name).read_text(encoding="utf-8")
                 self.assertIn("PYTHONUNBUFFERED=1", text)
+            self.assertIn("ProtectSystem=strict", result.stdout)
+
+    def test_units_without_mount_sandbox_when_unsupported(self):
+        # Containerised VPS (locked mounts) fail 226/NAMESPACE with
+        # the mount sandbox; units must then omit it but keep the
+        # non-mount hardening.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + '''
+                SANDBOX_MODE=off
+                write_service
+                write_web_service
+                cat "$SERVICE_FILE" "$WEB_SERVICE_FILE"
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("ProtectSystem=strict", result.stdout)
+            self.assertNotIn("PrivateTmp=true", result.stdout)
+            self.assertNotIn("ReadWritePaths=", result.stdout)
+            self.assertEqual(result.stdout.count("NoNewPrivileges=true"), 2)
+            self.assertEqual(result.stdout.count("CapabilityBoundingSet="), 2)
 
     def test_restart_requires_installed(self):
         with tempfile.TemporaryDirectory() as tmp:
