@@ -1,0 +1,13 @@
+.env
+*.env
+!.env.example
+bot.db
+bot.db-*
+bot.lock
+admins.json
+plans.json
+__pycache__/
+*.pyc
+*.tar.gz
+*.zip
+backups/
