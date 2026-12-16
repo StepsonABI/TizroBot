@@ -22,6 +22,7 @@ WEB_SERVICE_FILE="{tmp}/systemd/v2shop-web.service"
 NGINX_AVAILABLE_DIR="{tmp}/nginx/sites-available"
 NGINX_ENABLED_DIR="{tmp}/nginx/sites-enabled"
 NGINX_CONF_DIR="{tmp}/nginx/conf.d"
+CLI_BIN="{tmp}/usr/local/bin/v2shop"
 SERVICE_USER="$(id -un)"
 HEALTH_TIMEOUT=3
 HEALTH_SETTLE=0
@@ -513,6 +514,68 @@ EOF
             self.assertIn("APP_GONE", result.stdout)
             self.assertIn("DATA_KEPT", result.stdout)
             self.assertIn("ufw delete allow 9001/tcp", result.stdout)
+
+    def test_cli_command_install_and_remove(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "opt/v2shop"
+            make_app(app)
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + '''
+                install_cli_command
+                test -x "$CLI_BIN" && echo CLI_EXEC_OK
+                grep -qF "$APP_DIR/install.sh" "$CLI_BIN" && echo CLI_TARGET_OK
+                stat -c '%a' "$CLI_BIN"
+                # Idempotent: installing again replaces our own wrapper.
+                install_cli_command && echo CLI_AGAIN_OK
+                remove_cli_command
+                test ! -e "$CLI_BIN" && echo CLI_REMOVED_OK
+                # A foreign program with the same name is never touched.
+                mkdir -p "$(dirname "$CLI_BIN")"
+                printf '#!/bin/sh\\necho foreign\\n' > "$CLI_BIN"
+                chmod 755 "$CLI_BIN"
+                install_cli_command || echo CLI_FOREIGN_REFUSED
+                grep -q foreign "$CLI_BIN" && echo CLI_FOREIGN_KEPT
+                remove_cli_command
+                test -e "$CLI_BIN" && echo CLI_FOREIGN_STILL_KEPT
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for marker in ["CLI_EXEC_OK", "CLI_TARGET_OK", "\n755\n",
+                           "CLI_AGAIN_OK", "CLI_REMOVED_OK",
+                           "CLI_FOREIGN_REFUSED", "CLI_FOREIGN_KEPT",
+                           "CLI_FOREIGN_STILL_KEPT"]:
+                self.assertIn(marker, result.stdout)
+
+    def test_update_installs_cli_and_remove_deletes_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, src = self._update_layout(tmp)
+            cli = Path(tmp) / "usr/local/bin/v2shop"
+            result = self.run_bash(
+                LAYOUT.format(tmp=tmp) + f'''
+                SCRIPT_DIR="{src}"
+                do_update
+                test -x "$CLI_BIN" && echo CLI_AFTER_UPDATE
+                do_remove <<'EOF'
+y
+n
+EOF
+                test ! -e "$CLI_BIN" && echo CLI_AFTER_REMOVE_GONE
+                ''')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("CLI_AFTER_UPDATE", result.stdout)
+            self.assertIn("CLI_AFTER_REMOVE_GONE", result.stdout)
+            self.assertFalse(cli.exists())
+
+    def test_cli_subcommands_documented(self):
+        text = (ROOT / "install.sh").read_text(encoding="utf-8")
+        for marker in ["/usr/local/bin/v2shop", "install_cli_command",
+                       "remove_cli_command", "Usage: v2shop",
+                       "update|uninstall|restart|status|backup",
+                       "logs [LINES|-f]|webpanel"]:
+            self.assertIn(marker, text)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for marker in ["v2shop update", "v2shop webpanel",
+                       "v2shop uninstall", "/usr/local/bin/v2shop"]:
+            self.assertIn(marker, readme)
 
     def test_change_token_admin_invalid_choice_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
