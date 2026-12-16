@@ -13,6 +13,7 @@ ENV_FILE="${V2SHOP_ENV_FILE:-$ENV_DIR/v2shop.env}"
 BACKUP_DIR="${V2SHOP_BACKUP_DIR:-/var/backups/v2shop}"
 SERVICE_FILE="${V2SHOP_SERVICE_FILE:-/etc/systemd/system/v2shop.service}"
 WEB_SERVICE_FILE="${V2SHOP_WEB_SERVICE_FILE:-/etc/systemd/system/v2shop-web.service}"
+CLI_BIN="${V2SHOP_CLI_BIN:-/usr/local/bin/v2shop}"
 SERVICE_USER="${V2SHOP_SERVICE_USER:-v2shop}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "$PWD")"
 REPO_URL="${V2SHOP_REPO:-}"
@@ -67,6 +68,10 @@ validate_layout() {
   safe_dir_guard "$DATA_DIR" "DATA_DIR" || return 1
   safe_dir_guard "$ENV_DIR" "ENV_DIR" || return 1
   safe_dir_guard "$BACKUP_DIR" "BACKUP_DIR" || return 1
+  case "$CLI_BIN" in
+    /*/v2shop) ;;
+    *) err "مسیر دستور v2shop باید مطلق و به v2shop ختم شود: '$CLI_BIN'"; return 1;;
+  esac
   if [ "$APP_DIR" = "$DATA_DIR" ] || [ "$APP_DIR" = "$ENV_DIR" ] \
       || [ "$DATA_DIR" = "$ENV_DIR" ] || [ "$BACKUP_DIR" = "$DATA_DIR" ]; then
     err "مسیرهای نصب نباید یکی باشند (APP/DATA/ENV/BACKUP)."
@@ -206,6 +211,44 @@ fix_permissions() {
             "$BACKUP_DIR"/v2shop-backup-*.tar.gz.sha256 2>/dev/null || true
   [ -f "$SERVICE_FILE" ] && chmod 644 "$SERVICE_FILE"
   [ -f "$WEB_SERVICE_FILE" ] && chmod 644 "$WEB_SERVICE_FILE"
+  return 0
+}
+
+# ---------------------------------------------------------------- CLI command
+# Typing `v2shop` on the server opens this management menu; subcommands
+# (v2shop update|restart|status|logs|backup|webpanel|uninstall|...) run
+# the matching action directly. The wrapper carries a marker line so
+# uninstall only ever removes our own file, never a foreign program
+# that happens to share the name.
+CLI_MARKER="# V2Shop management command (installed by V2Shop install.sh)"
+install_cli_command() {
+  local dir="" tmp=""
+  dir="$(dirname "$CLI_BIN")"
+  mkdir -p "$dir" || return 1
+  if [ -e "$CLI_BIN" ] && [ ! -L "$CLI_BIN" ] \
+      && ! grep -qF "$CLI_MARKER" "$CLI_BIN" 2>/dev/null; then
+    err "فایل $CLI_BIN از قبل هست و مال V2Shop نیست؛ دستش نزدم. برای مدیریت: sudo bash $APP_DIR/install.sh"
+    return 1
+  fi
+  tmp="$dir/.v2shop-cli.$$"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '%s\n' "$CLI_MARKER"
+    printf 'if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then\n'
+    printf '  case "${1:-menu}" in -h|--help|help) ;; *) exec sudo bash %q "$@";; esac\n' "$APP_DIR/install.sh"
+    printf 'fi\n'
+    printf 'exec bash %q "$@"\n' "$APP_DIR/install.sh"
+  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$CLI_BIN" || { rm -f "$tmp"; return 1; }
+}
+remove_cli_command() {
+  if [ -f "$CLI_BIN" ] && grep -qF "$CLI_MARKER" "$CLI_BIN" 2>/dev/null; then
+    rm -f "$CLI_BIN"
+    say "🗑 دستور v2shop از $CLI_BIN حذف شد."
+  elif [ -L "$CLI_BIN" ] && [ "$(readlink "$CLI_BIN" 2>/dev/null)" = "$APP_DIR/install.sh" ]; then
+    rm -f "$CLI_BIN"
+  fi
   return 0
 }
 
@@ -1304,6 +1347,7 @@ do_install() {
     set_env BOT_LOCK "$DATA_DIR/bot.lock"
   fi
   fix_permissions
+  install_cli_command || true
   write_service
   systemctl enable v2shop >/dev/null
   setup_webpanel
@@ -1315,6 +1359,8 @@ do_install() {
   fi
   say ""
   say "✅ نصب تمام شد و ربات سالم است."
+  say "   از این به بعد هر وقت روی سرور بنویسید: v2shop"
+  say "   منوی مدیریت باز می‌شود (مثلاً: v2shop update ،v2shop status ،v2shop logs ،v2shop backup ،v2shop webpanel)."
   say "   در ربات «⚙️ تنظیمات مدیریت» را بزنید و پنل سنایی، کارت، کانال و پشتیبانی را وارد کنید تا فروش واقعی شروع شود."
   if webpanel_configured; then print_webpanel_access; fi
 }
@@ -1396,7 +1442,8 @@ do_update() {
       && cmp -s "$src/webpanel.py" "$APP_DIR/webpanel.py" \
       && cmp -s "$src/install.sh" "$APP_DIR/install.sh"; then
     rm -rf "$staging"; [ -n "$FETCH_TMP" ] && rm -rf "$FETCH_TMP"; FETCH_TMP=""
-    say "✅ همین حالا آخرین نسخه نصب است؛ آپدیتی لازم نیست."
+    install_cli_command || true
+    say "✅ همین حالا آخرین نسخه نصب است؛ آپدیتی لازم نیست. مدیریت: v2shop"
     return 0
   fi
   do_backup nosend || {
@@ -1413,6 +1460,7 @@ do_update() {
   fi
   [ -n "$FETCH_TMP" ] && rm -rf "$FETCH_TMP"; FETCH_TMP=""
   fix_permissions
+  install_cli_command || true
   write_service
   systemctl restart v2shop || true
   if webpanel_configured; then
@@ -1426,7 +1474,7 @@ do_update() {
       git -C "$APP_DIR" reset --soft "$git_ref" >/dev/null 2>&1 || true
     fi
     rm -rf "$staging"
-    say "✅ آپدیت شد و ربات سالم است. تنظیمات و دیتابیس حفظ شد."
+    say "✅ آپدیت شد و ربات سالم است. تنظیمات و دیتابیس حفظ شد. مدیریت: v2shop"
     return 0
   fi
   err "نسخه جدید سالم بالا نیامد؛ بازگردانی خودکار به نسخه قبلی…"
@@ -1463,6 +1511,7 @@ do_remove() {
   systemctl disable v2shop v2shop-web 2>/dev/null || true
   systemctl reset-failed v2shop v2shop-web 2>/dev/null || true
   remove_nginx_site
+  remove_cli_command
   rm -f "$SERVICE_FILE" "$WEB_SERVICE_FILE"
   systemctl daemon-reload 2>/dev/null || true
   # Close only the direct web-panel port we opened; 80/443 may serve
@@ -1536,7 +1585,7 @@ do_status() {
   else
     say "💾 هنوز بکاپی گرفته نشده (گزینه ۶ منو)."
   fi
-  say "🩺 برای بررسی کامل سلامت: sudo bash install.sh health"
+  say "🩺 برای بررسی کامل سلامت: v2shop health — منوی مدیریت: v2shop"
 }
 do_logs() {
   # do_logs [LINES|-f]
@@ -1753,7 +1802,8 @@ case "${1:-menu}" in
   start) do_start;;
   stop) do_stop;;
   -h|--help|help)
-    say "Usage: sudo bash install.sh [menu|install|update|remove|restart|status|backup|restore [FILE]|change|logs [LINES|-f]|webpanel|health|start|stop]";;
+    say "Usage: v2shop [menu|install|update|uninstall|restart|status|backup|restore [FILE]|change|logs [LINES|-f]|webpanel|health|start|stop]"
+    say "بدون دستور، منوی مدیریت باز می‌شود. / With no command, the management menu opens.";;
   *) err "دستور نامعتبر. --help را ببینید."; exit 1;;
 esac
 fi

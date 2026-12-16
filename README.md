@@ -106,13 +106,25 @@ python3 webpanel.py
 
 ## مدیریت سرور
 
-هر وقت خواستید دوباره منو را باز کنید:
+موقع نصب، دستور **`v2shop`** روی سرور نصب می‌شود (`/usr/local/bin/v2shop`). هر وقت خواستید منوی مدیریت را باز کنید، فقط بنویسید:
 
 ```bash
-sudo bash /opt/v2shop/install.sh
+v2shop
 ```
 
-یا مستقیم: `sudo bash install.sh update` (همچنین `restart`، `status`، `backup`، `restore [فایل]`، `change`، `logs [تعداد|-f]`، `webpanel`، `health`، `start`، `stop`، `remove`).
+یا هر بخش را مستقیم اجرا کنید:
+
+```bash
+v2shop update      # آپدیت
+v2shop restart     # ری‌استارت
+v2shop status      # وضعیت
+v2shop logs        # لاگ‌ها (v2shop logs 200 یا v2shop logs -f)
+v2shop backup      # بکاپ
+v2shop webpanel    # تنظیمات وب‌پنل
+v2shop uninstall   # حذف ربات (دستور v2shop هم حذف می‌شود)
+```
+
+همچنین: `v2shop restore [فایل]`، `v2shop change` (تغییر توکن/ادمین)، `v2shop health`، `v2shop start`، `v2shop stop` و `v2shop --help`. اگر با کاربر عادی اجراش کنید، خودش با `sudo` ادامه می‌دهد. نصب‌های قدیمی با اولین `v2shop update` یا آپدیت از منو، این دستور را می‌گیرند.
 
 - کد ربات: `/opt/v2shop` (مالک root؛ سرویس فقط می‌خواند)
 - دیتابیس و داده‌ها: `/var/lib/v2shop` (دسترسی `700`، فقط کاربر سیستمی `v2shop`)
