@@ -1,0 +1,2 @@
+Pillow>=9.0
+# segno (QR codes) is vendored in vendor/ — no install needed.

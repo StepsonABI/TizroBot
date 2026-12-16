@@ -1,0 +1,27 @@
+[Unit]
+Description=V2Shop Telegram VPN sales bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=v2shop
+Group=v2shop
+WorkingDirectory=/opt/v2shop
+EnvironmentFile=/etc/v2shop/v2shop.env
+ExecStart=/usr/bin/python3 /opt/v2shop/bot.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/v2shop
+
+[Install]
+WantedBy=multi-user.target
