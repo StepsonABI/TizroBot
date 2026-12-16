@@ -31,6 +31,10 @@ LOCK_FILE="${V2SHOP_LOCK_FILE:-/run/lock/v2shop-manager.lock}"
 # which validate_layout otherwise rejects (PrivateTmp/ProtectHome in the
 # units would hide a real install placed there).
 ALLOW_TMP_LAYOUT="${V2SHOP_ALLOW_TMP_LAYOUT:-0}"
+# Mount-namespace sandbox for the units: auto (probe), on, or off.
+SANDBOX_MODE="${V2SHOP_SANDBOX:-auto}"
+SANDBOX_OK=""
+SANDBOX_WARNED=0
 # Filled by the wizard / change flows; consumed by apply_webpanel_network.
 WEBPANEL_EMAIL_INPUT=""
 WEBPANEL_OLD_PORT=""
@@ -573,6 +577,49 @@ copy_app() {
 }
 
 # ---------------------------------------------------------------- services
+sandbox_supported() {
+  # The mount-namespace sandbox (PrivateTmp/PrivateDevices/
+  # ProtectSystem/ProtectHome/ReadWritePaths) fails with
+  # 226/NAMESPACE on containerised servers (LXC/OpenVZ-style VPS with
+  # locked mounts) even though systemd itself runs fine there — the
+  # bot then crash-loops and install reports failure. Probe once with
+  # a throwaway transient unit carrying the same directives; when the
+  # probe fails, units are written without the mount sandbox (the
+  # service user, NoNewPrivileges, empty CapabilityBoundingSet and
+  # UMask still apply).
+  case "$SANDBOX_MODE" in
+    on) return 0;;
+    off) return 1;;
+  esac
+  if [ -n "$SANDBOX_OK" ]; then
+    [ "$SANDBOX_OK" = "1" ]
+    return
+  fi
+  SANDBOX_OK=0
+  command -v systemd-run >/dev/null 2>&1 || return 1
+  mkdir -p "$DATA_DIR" 2>/dev/null || true
+  if systemd-run --quiet --wait --collect \
+       --unit="v2shop-sandbox-probe-$$" \
+       -p PrivateTmp=true -p PrivateDevices=true \
+       -p ProtectSystem=strict -p ProtectHome=true \
+       -p "ReadWritePaths=$DATA_DIR" \
+       /bin/true >/dev/null 2>&1; then
+    SANDBOX_OK=1
+    return 0
+  fi
+  return 1
+}
+sandbox_lines() {
+  if sandbox_supported; then
+    printf 'PrivateTmp=true\nPrivateDevices=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=%s\n' "$DATA_DIR"
+  else
+    if [ "$SANDBOX_WARNED" != "1" ]; then
+      SANDBOX_WARNED=1
+      say "⚠️ سندباکس systemd روی این سرور کار نمی‌کند (سرور کانتینری؟)؛ سرویس‌ها بدون سندباکس mount اجرا می‌شوند تا ربات بالا بیاید." >&2
+    fi
+    printf '# mount sandbox disabled: not supported on this server (226/NAMESPACE)\n'
+  fi
+}
 write_service() {
   # Atomic replace: a truncated unit file (interrupted write) would
   # leave systemd with a broken service. PYTHONUNBUFFERED so print()
@@ -602,12 +649,8 @@ TimeoutStopSec=20
 LimitNOFILE=65536
 UMask=0077
 NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-ProtectHome=true
 CapabilityBoundingSet=
-ReadWritePaths=$DATA_DIR
+$(sandbox_lines)
 
 [Install]
 WantedBy=multi-user.target
@@ -640,12 +683,8 @@ TimeoutStopSec=20
 LimitNOFILE=65536
 UMask=0077
 NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectSystem=strict
-ProtectHome=true
 CapabilityBoundingSet=
-ReadWritePaths=$DATA_DIR
+$(sandbox_lines)
 
 [Install]
 WantedBy=multi-user.target

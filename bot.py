@@ -1512,7 +1512,7 @@ class Panel:
         client["enable"] = bool(enable)
         try:
             out = self._request("POST",
-                                f"/panel/api/clients/update/{urllib.parse.quote(email, safe="")}",
+                                f"/panel/api/clients/update/{urllib.parse.quote(email, safe='')}",
                                 client)
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
@@ -1544,7 +1544,7 @@ class Panel:
         client["enable"] = bool(enabled)
         try:
             out = self._request("POST",
-                                f"/panel/api/clients/update/{urllib.parse.quote(email, safe="")}",
+                                f"/panel/api/clients/update/{urllib.parse.quote(email, safe='')}",
                                 client)
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
@@ -1586,11 +1586,11 @@ class Panel:
     def client_traffic(self, email):
         self.login()
         try:
-            out = self._request("GET", f"/panel/api/clients/traffic/{urllib.parse.quote(email, safe="")}")
+            out = self._request("GET", f"/panel/api/clients/traffic/{urllib.parse.quote(email, safe='')}")
         except urllib.error.HTTPError as exc:
             if exc.code != 404:
                 raise
-            out = self._request("GET", f"/panel/api/inbounds/getClientTraffics/{urllib.parse.quote(email, safe="")}")
+            out = self._request("GET", f"/panel/api/inbounds/getClientTraffics/{urllib.parse.quote(email, safe='')}")
         if not out.get("success", True):
             raise RuntimeError(out.get("msg") or "traffic lookup failed")
         return out.get("obj") or {}
