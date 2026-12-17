@@ -22,6 +22,14 @@
 
 ## نصب با یک دستور
 
+روی سرور Ubuntu/Debian با دسترسی root این یک خط را بزنید:
+
+```bash
+bash <(curl -Ls https://raw.githubusercontent.com/StepsonABI/TizroBot/main/install.sh)
+```
+
+یا دستی با git:
+
 ```bash
 git clone https://github.com/StepsonABI/TizroBot.git
 cd TizroBot
