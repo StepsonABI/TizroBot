@@ -43,14 +43,14 @@ say() { printf '%s\n' "$*"; }
 err() { printf '❌ %s\n' "$*" >&2; }
 need_root() {
   if [ "$(id -u)" -ne 0 ]; then
-    err "این اسکریپت باید با root یا sudo اجرا شود / Run as root or with sudo."
+    err "Run as root or with sudo."
     exit 1
   fi
 }
 confirm() {
   local prompt="$1" ans=""
   read -r -p "$prompt [y/N] " ans || true
-  case "$ans" in y|Y|yes|YES|بله) return 0;; *) return 1;; esac
+  case "$ans" in y|Y|yes|YES) return 0;; *) return 1;; esac
 }
 # Prompt readers that fail on EOF instead of letting validation loops
 # spin forever on a closed stdin (Ctrl-D, non-interactive run). An
@@ -58,7 +58,7 @@ confirm() {
 read_input() {
   local _var="$1" _prompt="$2" _val=""
   if ! read -r -p "$_prompt" _val && [ -z "$_val" ]; then
-    err "ورودی بسته شد؛ عملیات لغو شد."
+    err "Input closed; operation cancelled."
     return 1
   fi
   printf -v "$_var" '%s' "$_val"
@@ -67,7 +67,7 @@ read_secret() {
   local _var="$1" _prompt="$2" _val=""
   if ! read -r -s -p "$_prompt" _val && [ -z "$_val" ]; then
     echo >&2
-    err "ورودی بسته شد؛ عملیات لغو شد."
+    err "Input closed; operation cancelled."
     return 1
   fi
   echo >&2
@@ -88,10 +88,10 @@ safe_dir_guard() {
   case "$path" in
     ""|"/"|"/bin"|"/boot"|"/dev"|"/etc"|"/home"|"/lib"|"/lib64"|"/opt"|\
     "/proc"|"/root"|"/run"|"/sbin"|"/sys"|"/tmp"|"/usr"|"/var"|*..*)
-      err "مسیر ناامن برای $label: '$path' — عملیات متوقف شد."
+      err "Unsafe path for $label: '$path' — operation stopped."
       return 1;;
     /*) return 0;;
-    *) err "مسیر $label باید مطلق باشد: '$path'"; return 1;;
+    *) err "$label path must be absolute: '$path'"; return 1;;
   esac
 }
 paths_overlap() {
@@ -112,14 +112,14 @@ validate_layout() {
            "$SERVICE_FILE" "$WEB_SERVICE_FILE" "$CLI_BIN" "$ENV_FILE"; do
     case "$p" in
       /*) ;;
-      *) err "مسیر باید مطلق باشد: '$p'"; return 1;;
+      *) err "Path must be absolute: '$p'"; return 1;;
     esac
     # Paths land unquoted in systemd units (ExecStart, ReadWritePaths,
     # EnvironmentFile): whitespace splits them, % starts a systemd
     # specifier, quotes/backslash start unit-file escaping.
     case "$p" in
       *[[:space:]]*|*%*|*'"'*|*"'"*|*\\*)
-        err "مسیر نباید فاصله یا % یا کوتیشن داشته باشد: '$p'"; return 1;;
+        err "Path must not contain spaces, %, or quotes: '$p'"; return 1;;
     esac
   done
   safe_dir_guard "$APP_DIR" "APP_DIR" || return 1
@@ -133,25 +133,25 @@ validate_layout() {
     for p in "$APP_DIR" "$DATA_DIR" "$ENV_DIR" "$BACKUP_DIR"; do
       case "$p" in
         /tmp/*|/var/tmp/*|/home/*|/root/*|/run/*|/dev/*|/proc/*|/sys/*)
-          err "مسیر $p برای نصب مناسب نیست (سرویس با PrivateTmp/ProtectHome آن را نمی‌بیند)."
+          err "Path $p is not suitable for installation (the service cannot see it with PrivateTmp/ProtectHome)."
           return 1;;
       esac
     done
   fi
   case "$CLI_BIN" in
     /*/tizrobot) ;;
-    *) err "مسیر دستور tizrobot باید مطلق و به tizrobot ختم شود: '$CLI_BIN'"; return 1;;
+    *) err "The tizrobot command path must be absolute and end with tizrobot: '$CLI_BIN'"; return 1;;
   esac
   case "$ENV_FILE" in
     "$ENV_DIR"/*) ;;
-    *) err "فایل تنظیمات باید داخل پوشه تنظیمات باشد: '$ENV_FILE'"; return 1;;
+    *) err "The settings file must be inside the settings directory: '$ENV_FILE'"; return 1;;
   esac
   local -a dirs=("$APP_DIR" "$DATA_DIR" "$ENV_DIR" "$BACKUP_DIR")
   local i=0 j=0
   for i in 0 1 2 3; do
     for j in 0 1 2 3; do
       if [ "$i" -lt "$j" ] && paths_overlap "${dirs[$i]}" "${dirs[$j]}"; then
-        err "مسیرهای نصب نباید یکی یا داخل هم باشند: ${dirs[$i]} و ${dirs[$j]}"
+        err "Install paths must not be identical or nested inside each other: ${dirs[$i]} and ${dirs[$j]}"
         return 1
       fi
     done
@@ -166,7 +166,7 @@ acquire_lock() {
   mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || return 0
   exec 9>"$LOCK_FILE" || return 0
   if ! flock -n 9; then
-    err "یک عملیات مدیریت TizroBot دیگر در حال اجراست؛ صبر کنید و دوباره تلاش کنید."
+    err "Another TizroBot management operation is already running; please wait and try again."
     return 1
   fi
   TIZROBOT_LOCK_HELD=1
@@ -178,7 +178,7 @@ run_action() {
 }
 check_systemd() {
   if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
-    err "systemd پیدا نشد؛ TizroBot به سرور اوبونتو/دبیان با systemd نیاز دارد."
+    err "systemd not found; TizroBot requires an Ubuntu/Debian server with systemd."
     return 1
   fi
 }
@@ -188,7 +188,7 @@ set_env() {
   # set_env KEY VALUE — atomic update/append in ENV_FILE (never sourced).
   local key="$1" value="$2"
   case "$value" in
-    *$'\n'*|*$'\r'*) err "مقدار $key نباید چندخطی باشد."; return 1;;
+    *$'\n'*|*$'\r'*) err "The value of $key must not span multiple lines."; return 1;;
   esac
   mkdir -p "$ENV_DIR"; chmod 700 "$ENV_DIR" 2>/dev/null || true
   touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
@@ -301,7 +301,7 @@ ensure_service_user() {
   # instead of crash-looping.
   if [ "$SERVICE_USER" = "root" ] \
       || ! [[ "$SERVICE_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
-    err "کاربر سرویس معتبر نیست: '$SERVICE_USER' (نباید root باشد)."
+    err "Invalid service user: '$SERVICE_USER' (must not be root)."
     return 1
   fi
   mkdir -p "$DATA_DIR"
@@ -310,11 +310,11 @@ ensure_service_user() {
         --shell /usr/sbin/nologin "$SERVICE_USER" 2>/dev/null \
       || useradd --system --no-create-home --home-dir "$DATA_DIR" \
         --shell /sbin/nologin "$SERVICE_USER" \
-      || { err "ساخت کاربر سیستمی $SERVICE_USER ناموفق بود."; return 1; }
+      || { err "Failed to create system user $SERVICE_USER."; return 1; }
   fi
   if ! getent group "$SERVICE_USER" >/dev/null 2>&1; then
     groupadd --system "$SERVICE_USER" 2>/dev/null \
-      || { err "ساخت گروه سیستمی $SERVICE_USER ناموفق بود."; return 1; }
+      || { err "Failed to create system group $SERVICE_USER."; return 1; }
   fi
 }
 fix_permissions() {
@@ -368,7 +368,7 @@ install_cli_command() {
   mkdir -p "$dir" || return 1
   if [ -e "$CLI_BIN" ] && [ ! -L "$CLI_BIN" ] \
       && ! grep -qF "$CLI_MARKER" "$CLI_BIN" 2>/dev/null; then
-    err "فایل $CLI_BIN از قبل هست و مال TizroBot نیست؛ دستش نزدم. برای مدیریت: sudo bash $APP_DIR/install.sh"
+    err "File $CLI_BIN already exists and does not belong to TizroBot; left it untouched. To manage TizroBot: sudo bash $APP_DIR/install.sh"
     return 1
   fi
   tmp="$dir/.tizrobot-cli.$$"
@@ -387,7 +387,7 @@ install_cli_command() {
 remove_cli_command() {
   if [ -f "$CLI_BIN" ] && grep -qF "$CLI_MARKER" "$CLI_BIN" 2>/dev/null; then
     rm -f "$CLI_BIN"
-    say "🗑 دستور tizrobot از $CLI_BIN حذف شد."
+    say "🗑 Removed the tizrobot command from $CLI_BIN."
   elif [ -L "$CLI_BIN" ] && [ "$(readlink "$CLI_BIN" 2>/dev/null)" = "$APP_DIR/install.sh" ]; then
     rm -f "$CLI_BIN"
   fi
@@ -404,11 +404,11 @@ detect_os() {
   fi
   case "$id:$version" in
     ubuntu:20.04|ubuntu:22.04|ubuntu:24.04|debian:*)
-      say "🖥 سیستم‌عامل: $id $version (پشتیبانی‌شده)";;
+      say "🖥 Operating system: $id $version (supported)";;
     ubuntu:*)
-      say "⚠️ اوبونتو $version تست نشده؛ نسخه‌های تست‌شده 20.04 و 22.04 و 24.04 هستند. ادامه می‌دهم…";;
-    "") say "⚠️ سیستم‌عامل مشخص نشد؛ ادامه می‌دهم…";;
-    *) say "⚠️ $id $version تست نشده؛ TizroBot برای اوبونتو/دبیان بهینه شده. ادامه می‌دهم…";;
+      say "⚠️ Ubuntu $version is untested; tested versions are 20.04, 22.04, and 24.04. Continuing…";;
+    "") say "⚠️ Could not detect the operating system; continuing…";;
+    *) say "⚠️ $id $version is untested; TizroBot is optimized for Ubuntu/Debian. Continuing…";;
   esac
 }
 apt_install() {
@@ -439,27 +439,27 @@ install_packages() {
   detect_os
   if command -v apt-get >/dev/null 2>&1; then
     if base_packages_present; then
-      say "📦 پیش‌نیازها از قبل نصب‌اند؛ apt رد شد."
+      say "📦 Prerequisites are already installed; skipped apt."
     else
-      apt_update || { err "apt-get update ناموفق بود؛ اینترنت/مخازن را چک کنید."; return 1; }
+      apt_update || { err "apt-get update failed; check your internet connection and repositories."; return 1; }
       apt_install python3 python3-pil fonts-dejavu-core \
         ca-certificates curl git tar hostname mawk \
-        || { err "نصب پیش‌نیازها با apt ناموفق بود."; return 1; }
+        || { err "Failed to install prerequisites with apt."; return 1; }
     fi
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y python3 python3-pillow ca-certificates curl git tar \
-      || { err "نصب پیش‌نیازها با dnf ناموفق بود."; return 1; }
+      || { err "Failed to install prerequisites with dnf."; return 1; }
   elif command -v yum >/dev/null 2>&1; then
     yum install -y python3 python3-pillow ca-certificates curl git tar \
-      || { err "نصب پیش‌نیازها با yum ناموفق بود."; return 1; }
+      || { err "Failed to install prerequisites with yum."; return 1; }
   else
-    err "مدیر بسته پشتیبانی‌شده پیدا نشد (apt/dnf/yum). Python 3.8+ و Pillow را دستی نصب کنید."
+    err "No supported package manager found (apt/dnf/yum). Install Python 3.8+ and Pillow manually."
     return 1
   fi
   verify_python
 }
 verify_python() {
-  python3 - <<'PY' || { err "Python 3.8+ با Pillow و sqlite3 و ssl لازم است (python3-pil / python3-pillow)."; return 1; }
+  python3 - <<'PY' || { err "Python 3.8+ with Pillow, sqlite3, and ssl is required (python3-pil / python3-pillow)."; return 1; }
 import sqlite3, ssl, sys  # noqa: F401
 # Ubuntu 20.04 ships Python 3.8; the code is kept 3.8-compatible.
 assert sys.version_info >= (3, 8), sys.version
@@ -485,17 +485,17 @@ fetch_source() {
     echo "$SCRIPT_DIR"; return 0
   fi
   if [ -z "$REPO_URL" ]; then
-    read -r -p "آدرس گیت‌هاب TizroBot / GitHub repo URL: " REPO_URL || true
+    read -r -p "TizroBot GitHub repo URL: " REPO_URL || true
   fi
   case "$REPO_URL" in
     https://*|git@*|ssh://*|/*|./*|../*) ;;
-    *) err "آدرس ریپو معتبر نیست: $REPO_URL"; return 1;;
+    *) err "Invalid repo URL: $REPO_URL"; return 1;;
   esac
   FETCH_TMP="$(mktemp -d)"
   : > "$FETCH_TMP/.tizrobot-fetch"
   if ! git_noninteractive clone --depth 1 -- "$REPO_URL" "$FETCH_TMP/TizroBot" >&2; then
     rm -rf "$FETCH_TMP"; FETCH_TMP=""
-    err "دانلود از گیت‌هاب ناموفق بود: $REPO_URL"
+    err "Download from GitHub failed: $REPO_URL"
     return 1
   fi
   echo "$FETCH_TMP/TizroBot"
@@ -518,18 +518,18 @@ validate_source() {
   local src="$1" f=""
   for f in bot.py webpanel.py install.sh; do
     if [ ! -s "$src/$f" ]; then
-      err "فایل $f در منبع پیدا نشد یا خالی است: $src"
+      err "File $f is missing or empty in the source: $src"
       return 1
     fi
   done
-  python3 - "$src/bot.py" "$src/webpanel.py" <<'PY' || { err "کد جدید خطای نحوی دارد؛ نصب/آپدیت متوقف شد."; return 1; }
+  python3 - "$src/bot.py" "$src/webpanel.py" <<'PY' || { err "The new code has a syntax error; install/update stopped."; return 1; }
 import pathlib, sys
 for name in sys.argv[1:]:
     compile(pathlib.Path(name).read_text(encoding="utf-8"), name, "exec")
 PY
-  bash -n "$src/install.sh" || { err "install.sh جدید خطای نحوی دارد."; return 1; }
+  bash -n "$src/install.sh" || { err "The new install.sh has a syntax error."; return 1; }
   if [ ! -d "$src/vendor/segno" ]; then
-    say "⚠️ پوشه vendor/segno در منبع نیست؛ QR ممکن است کار نکند."
+    say "⚠️ The vendor/segno directory is missing from the source; QR codes may not work."
   fi
 }
 copy_app() {
@@ -538,7 +538,7 @@ copy_app() {
   # running it — or bot.py while it runs — cannot corrupt the reader.
   local src="$1" f="" tmp=""
   if [ "$(cd "$src" 2>/dev/null && pwd)" = "$(cd "$APP_DIR" 2>/dev/null && pwd)" ]; then
-    say "ℹ️ منبع همان پوشه نصب است؛ کپی لازم نیست."
+    say "ℹ️ The source is the install directory itself; no copy needed."
     return 0
   fi
   validate_source "$src" || return 1
@@ -571,7 +571,7 @@ copy_app() {
       chmod 700 "$APP_DIR/.git"
     else
       rm -rf "$APP_DIR/.git.new.$$"
-      say "⚠️ کپی .git ناموفق بود؛ آپدیت بعدی از روی فایل‌ها انجام می‌شود."
+      say "⚠️ Failed to copy .git; the next update will be done from the files."
     fi
   fi
 }
@@ -615,7 +615,7 @@ sandbox_lines() {
   else
     if [ "$SANDBOX_WARNED" != "1" ]; then
       SANDBOX_WARNED=1
-      say "⚠️ سندباکس systemd روی این سرور کار نمی‌کند (سرور کانتینری؟)؛ سرویس‌ها بدون سندباکس mount اجرا می‌شوند تا ربات بالا بیاید." >&2
+      say "⚠️ The systemd sandbox does not work on this server (containerized server?); services will run without the mount sandbox so the bot can start." >&2
     fi
     printf '# mount sandbox disabled: not supported on this server (226/NAMESPACE)\n'
   fi
@@ -625,7 +625,7 @@ write_service() {
   # leave systemd with a broken service. PYTHONUNBUFFERED so print()
   # reaches journalctl immediately instead of sitting in a block
   # buffer; PYTHONDONTWRITEBYTECODE because APP_DIR is read-only
-  # under ProtectSystem=strict; LANG for Persian log output.
+  # under ProtectSystem=strict; LANG for UTF-8 log output.
   local tmp=""
   mkdir -p "$(dirname "$SERVICE_FILE")"
   tmp="$SERVICE_FILE.new.$$"
@@ -700,7 +700,7 @@ health_check_unit() {
   # loop, and (for the web panel) answering HTTP on loopback.
   local unit="$1" port="${2:-}" deadline=$((SECONDS + HEALTH_TIMEOUT))
   local pid="" pid2="" restarts="" restarts2="" code=""
-  say "🩺 بررسی سلامت $unit …"
+  say "🩺 Health check: checking $unit …"
   while [ "$SECONDS" -lt "$deadline" ]; do
     if systemctl is-active --quiet "$unit" 2>/dev/null; then
       pid="$(systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0)"
@@ -712,14 +712,14 @@ health_check_unit() {
         if systemctl is-active --quiet "$unit" 2>/dev/null \
             && [ "$pid2" = "$pid" ] && [ "$restarts2" = "$restarts" ]; then
           if [ -z "$port" ]; then
-            say "✅ $unit سالم است (PID $pid)."
+            say "✅ $unit is healthy (PID $pid)."
             return 0
           fi
           code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
                   "http://127.0.0.1:$port/login" 2>/dev/null || echo 000)"
           case "$code" in
             200|301|302|303)
-              say "✅ $unit سالم است (PID $pid، HTTP $code)."
+              say "✅ $unit is healthy (PID $pid, HTTP $code)."
               return 0;;
           esac
         fi
@@ -727,7 +727,7 @@ health_check_unit() {
     fi
     sleep 1
   done
-  err "$unit سالم بالا نیامد. وضعیت و آخرین لاگ‌ها:"
+  err "$unit did not start up healthy. Status and latest logs:"
   systemctl --no-pager --full status "$unit" 2>&1 | head -n 20 || true
   journalctl -u "$unit" -n 30 --no-pager 2>/dev/null || true
   return 1
@@ -744,7 +744,7 @@ health_check_all() {
     health_check_unit tizrobot-web "$port" || failed=1
   fi
   if [ "$checked" -eq 0 ]; then
-    err "هیچ سرویسی نصب نیست."
+    err "No service is installed."
     return 1
   fi
   [ "$failed" -eq 0 ]
@@ -770,25 +770,25 @@ open_firewall() {
   local tool port=""; tool="$(firewall_tool)"
   case "$tool" in
     ufw) for port in "$@"; do ufw allow "$port/tcp" >/dev/null 2>&1 || true; done
-         say "🧱 فایروال ufw: پورت‌های $* باز شدند.";;
+         say "🧱 ufw firewall: opened ports $*.";;
     firewalld) for port in "$@"; do
                  firewall-cmd --permanent --add-port="$port/tcp" >/dev/null 2>&1 || true
                done
                firewall-cmd --reload >/dev/null 2>&1 || true
-               say "🧱 فایروال firewalld: پورت‌های $* باز شدند.";;
-    *) say "🧱 فایروال فعالی (ufw/firewalld) پیدا نشد؛ اگر فایروال ابری دارید پورت‌های $* را آنجا باز کنید.";;
+               say "🧱 firewalld firewall: opened ports $*.";;
+    *) say "🧱 No active firewall (ufw/firewalld) found; if you have a cloud firewall, open ports $* there.";;
   esac
 }
 close_firewall() {
   local tool port=""; tool="$(firewall_tool)"
   case "$tool" in
     ufw) for port in "$@"; do ufw delete allow "$port/tcp" >/dev/null 2>&1 || true; done
-         say "🧱 فایروال ufw: پورت‌های $* بسته شدند.";;
+         say "🧱 ufw firewall: closed ports $*.";;
     firewalld) for port in "$@"; do
                  firewall-cmd --permanent --remove-port="$port/tcp" >/dev/null 2>&1 || true
                done
                firewall-cmd --reload >/dev/null 2>&1 || true
-               say "🧱 فایروال firewalld: پورت‌های $* بسته شدند.";;
+               say "🧱 firewalld firewall: closed ports $*.";;
     *) : ;;  # nothing was opened by us through a local firewall
   esac
 }
@@ -807,21 +807,21 @@ webpanel_url() {
 }
 print_webpanel_access() {
   local user; user="$(get_env WEBPANEL_USERNAME)"; user="${user:-admin}"
-  say "🌐 لینک وب‌پنل / Web panel: $(webpanel_url)"
-  say "👤 نام کاربری وب‌پنل / Username: $user"
-  say "🔑 رمز وب‌پنل همان رمزی است که در نصب وارد کردید."
+  say "🌐 Web panel link: $(webpanel_url)"
+  say "👤 Web panel username: $user"
+  say "🔑 The web panel password is the one you entered during installation."
   if [ "$(get_env WEBPANEL_HTTPS)" = "1" ] && [ -n "$(get_env WEBPANEL_DOMAIN)" ]; then
-    say "📱 مینی‌اپ فروشگاه / Mini App: https://$(get_env WEBPANEL_DOMAIN)/app"
+    say "📱 Store Mini App: https://$(get_env WEBPANEL_DOMAIN)/app"
   fi
   if [ -n "$(get_env ZARINPAL_MERCHANT_ID)" ]; then
     if [ -n "$(get_env PUBLIC_BASE_URL)" ]; then
-      say "💳 درگاه زرین‌پال فعال است (کال‌بک: $(get_env PUBLIC_BASE_URL)/zarinpal/callback)"
+      say "💳 Zarinpal gateway is active (callback: $(get_env PUBLIC_BASE_URL)/zarinpal/callback)"
     else
-      say "⚠️ مرچنت زرین‌پال هست ولی دامنه HTTPS نیست؛ کال‌بک پرداخت کار نمی‌کند."
+      say "⚠️ A Zarinpal merchant ID is set but there is no HTTPS domain; the payment callback will not work."
     fi
   fi
   if [ -z "$(get_env WEBPANEL_DOMAIN)" ]; then
-    say "⚠️ بدون دامنه، لینک با آی‌پی و پورت است و HTTPS ندارد؛ برای امنیت بیشتر از منوی وب‌پنل یک زیردامنه وصل کنید."
+    say "⚠️ Without a domain, the link uses the IP address and port and has no HTTPS; for better security, connect a subdomain from the web panel menu."
   fi
 }
 render_nginx_site() {
@@ -863,7 +863,7 @@ nginx_site_path() {
 reload_nginx() {
   command -v nginx >/dev/null 2>&1 || return 1
   if ! nginx -t >/dev/null 2>&1; then
-    err "تنظیمات nginx خطا دارد:"
+    err "nginx configuration has an error:"
     nginx -t || true
     return 1
   fi
@@ -875,12 +875,12 @@ write_nginx_site() {
   # On any failure the previous site (if any) is put back, so a broken
   # config is never left enabled to break the next nginx restart.
   local domain="$1" port="$2" path="" backup="" other="" escaped="" tmp=""
-  path="$(nginx_site_path)" || { err "پوشه تنظیمات nginx پیدا نشد."; return 1; }
+  path="$(nginx_site_path)" || { err "nginx configuration directory not found."; return 1; }
   escaped="$(printf '%s' "$domain" | sed 's/\./\\./g')"
   other="$(grep -rl "server_name[^;]*\\b${escaped}\\b" \
       "$NGINX_AVAILABLE_DIR" "$NGINX_CONF_DIR" 2>/dev/null \
       | grep -v "^${path}$" | head -n 1 || true)"
-  [ -n "$other" ] && say "⚠️ دامنه $domain در فایل دیگری هم هست: $other (ممکن است تداخل شود)"
+  [ -n "$other" ] && say "⚠️ Domain $domain also appears in another file: $other (this may cause a conflict)"
   mkdir -p "$(dirname "$path")"
   if [ -f "$path" ]; then
     backup="$path.bak.$$"
@@ -911,7 +911,7 @@ PY
     [ -n "$backup" ] && rm -f "$backup"
     return 0
   fi
-  err "nginx با تنظیمات جدید بالا نیامد؛ تنظیمات قبلی برگردانده شد."
+  err "nginx did not start with the new configuration; the previous configuration was restored."
   if [ -n "$backup" ]; then
     mv -f "$backup" "$path"
   else
@@ -928,7 +928,7 @@ remove_nginx_site() {
         "$NGINX_CONF_DIR/$NGINX_SITE_NAME".bak.* 2>/dev/null || true
   if command -v nginx >/dev/null 2>&1; then
     reload_nginx >/dev/null 2>&1 \
-      || say "⚠️ سایت TizroBot از nginx حذف شد ولی reload nginx ناموفق بود (تنظیمات دیگری خطا دارد؟)."
+      || say "⚠️ The TizroBot site was removed from nginx but reloading nginx failed (does another configuration have an error?)."
   fi
   return 0
 }
@@ -956,7 +956,7 @@ install_nginx_certbot() {
   if command -v nginx >/dev/null 2>&1 && certbot_nginx_plugin_present; then
     return 0
   fi
-  say "📦 نصب nginx و certbot برای وب‌پنل…"
+  say "📦 Installing nginx and certbot for the web panel…"
   if command -v apt-get >/dev/null 2>&1; then
     apt_update || return 1
     apt_install nginx certbot python3-certbot-nginx || return 1
@@ -966,7 +966,7 @@ install_nginx_certbot() {
   elif command -v yum >/dev/null 2>&1; then
     yum install -y nginx certbot python3-certbot-nginx || yum install -y nginx certbot
   else
-    err "مدیر بسته برای نصب nginx پیدا نشد."
+    err "No package manager found to install nginx."
     return 1
   fi
 }
@@ -987,20 +987,20 @@ setup_https() {
   # setup_https DOMAIN EMAIL — Let's Encrypt via certbot; best effort.
   local domain="$1" email="$2" ip=""
   if ! command -v certbot >/dev/null 2>&1; then
-    err "certbot نصب نیست؛ وب‌پنل فعلاً با HTTP روی دامنه باز می‌شود."
+    err "certbot is not installed; the web panel will open over HTTP on the domain for now."
     return 1
   fi
   ip="$(public_ip)"
   if ! dns_points_here "$domain" "$ip"; then
-    say "⚠️ دامنه $domain هنوز به آی‌پی سرور ($ip) اشاره نمی‌کند (رکورد A را چک کنید؛ پخش DNS ممکن است طول بکشد)."
-    confirm "با این حال برای گرفتن گواهی تلاش کنم؟ / Try anyway?" || {
+    say "⚠️ Domain $domain does not point to the server IP ($ip) yet (check the A record; DNS propagation may take a while)."
+    confirm "Try to obtain the certificate anyway?" || {
       set_env WEBPANEL_HTTPS "0"; set_env WEBPANEL_COOKIE_SECURE "0"
-      say "ℹ️ وب‌پنل فعلاً با http://$domain باز می‌شود؛ بعد از درست شدن DNS از منوی وب‌پنل دوباره تلاش کنید."
+      say "ℹ️ The web panel will open at http://$domain for now; once DNS is fixed, try again from the web panel menu."
       return 1
     }
   fi
-  say "🔒 گرفتن گواهی HTTPS برای $domain از Let's Encrypt…"
-  say "   (پورت‌های ۸۰ و ۴۴۳ باید از اینترنت باز باشند)"
+  say "🔒 Obtaining an HTTPS certificate for $domain from Let's Encrypt…"
+  say "   (ports 80 and 443 must be open to the internet)"
   local -a args=(--nginx -d "$domain" --non-interactive --agree-tos --redirect)
   if [ -n "$email" ]; then args+=(--email "$email")
   else args+=(--register-unsafely-without-email); fi
@@ -1009,10 +1009,10 @@ setup_https() {
     set_env WEBPANEL_COOKIE_SECURE "1"
     # Automatic renewal (certbot package usually ships the timer).
     systemctl enable --now certbot.timer >/dev/null 2>&1 || true
-    say "✅ HTTPS فعال شد (تمدید خودکار گواهی با certbot.timer)."
+    say "✅ HTTPS is active (automatic certificate renewal via certbot.timer)."
     return 0
   fi
-  err "گواهی HTTPS گرفته نشد (DNS یا فایروال را چک کنید). وب‌پنل با http://$domain باز می‌شود؛ بعداً از منوی وب‌پنل دوباره تلاش کنید."
+  err "Could not obtain the HTTPS certificate (check DNS or the firewall). The web panel will open at http://$domain; try again later from the web panel menu."
   set_env WEBPANEL_HTTPS "0"
   set_env WEBPANEL_COOKIE_SECURE "0"
   return 1
@@ -1020,30 +1020,30 @@ setup_https() {
 ask_web_password() {
   local pw="" pw2="" hash=""
   while true; do
-    read_secret pw "رمز وب‌پنل (حداقل ۸ حرف) / Web panel password: " || return 1
-    read_secret pw2 "تکرار رمز / Repeat password: " || return 1
-    if [ "${#pw}" -lt 8 ]; then err "رمز کوتاه است."; continue; fi
-    if [ "$pw" != "$pw2" ]; then err "رمزها یکی نیستند."; continue; fi
+    read_secret pw "Web panel password (at least 8 characters): " || return 1
+    read_secret pw2 "Repeat password: " || return 1
+    if [ "${#pw}" -lt 8 ]; then err "Password is too short."; continue; fi
+    if [ "$pw" != "$pw2" ]; then err "Passwords do not match."; continue; fi
     break
   done
   # Password goes via stdin, never argv; only the PBKDF2 hash is stored.
   hash="$(printf '%s' "$pw" | python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import webpanel; print(webpanel.hash_password(sys.stdin.read()))' "$APP_DIR")"
-  [ -n "$hash" ] || { err "ساخت هش رمز ناموفق بود."; return 1; }
+  [ -n "$hash" ] || { err "Failed to create the password hash."; return 1; }
   set_env WEBPANEL_PASSWORD_HASH "$hash"
 }
 ask_webpanel_port() {
   # Echoes a valid, free-enough port. $1 = current port (may be ours).
   local current="${1:-}" port=""
   while true; do
-    read_input port "پورت / Port [${current:-8765}]: " || return 1
+    read_input port "Port [${current:-8765}]: " || return 1
     port="${port:-${current:-8765}}"
     if ! valid_webpanel_port "$port"; then
-      err "پورت باید عددی بین ۱۰۲۴ تا ۶۵۵۳۵ باشد."
+      err "Port must be a number between 1024 and 65535."
       continue
     fi
     if [ "$port" != "$current" ] && port_in_use "$port"; then
-      say "⚠️ پورت $port الان توسط برنامه دیگری استفاده می‌شود." >&2
-      confirm "با همین پورت ادامه بدهم؟ / Continue anyway?" || continue
+      say "⚠️ Port $port is currently in use by another program." >&2
+      confirm "Continue with this port anyway?" || continue
     fi
     printf '%s' "$port"
     return 0
@@ -1055,35 +1055,35 @@ webpanel_wizard() {
   current_domain="$(get_env WEBPANEL_DOMAIN)"
   WEBPANEL_OLD_PORT="$(get_env WEBPANEL_PORT)"
   say ""
-  say "🌐 تنظیم وب‌پنل مدیریت / Web panel setup"
-  say "۱) زیردامنه یا دامنه وب‌پنل (مثلاً panel.example.com)"
-  say "   قبلش در DNS یک رکورد A برای همین زیردامنه بسازید که به آی‌پی سرور ($(public_ip)) اشاره کند."
-  say "   اگر دامنه ندارید خالی بگذارید؛ لینک با آی‌پی و پورت داده می‌شود."
+  say "🌐 Web panel setup"
+  say "1) Web panel subdomain or domain (e.g. panel.example.com)"
+  say "   First create a DNS A record for this subdomain pointing to the server IP ($(public_ip))."
+  say "   If you do not have a domain, leave it empty; the link will use the IP address and port."
   while true; do
     if [ -n "$current_domain" ]; then
-      read_input domain "زیردامنه / Subdomain [$current_domain] (برای حذف دامنه: -) : " || return 1
+      read_input domain "Subdomain [$current_domain] (enter - to remove the domain): " || return 1
       [ -z "$domain" ] && domain="$current_domain"
       [ "$domain" = "-" ] && domain=""
     else
-      read_input domain "زیردامنه / Subdomain (اختیاری): " || return 1
+      read_input domain "Subdomain (optional): " || return 1
     fi
     domain="$(normalize_domain "$domain")"
     [ -z "$domain" ] && break
     valid_domain "$domain" && break
-    err "دامنه معتبر نیست؛ مثلاً panel.example.com"
+    err "Invalid domain; e.g. panel.example.com"
   done
-  say "۲) پورت وب‌پنل روی سرور"
+  say "2) Web panel port on the server"
   port="$(ask_webpanel_port "$(get_env WEBPANEL_PORT)")"
-  say "۳) نام کاربری ورود به وب‌پنل"
+  say "3) Web panel login username"
   while true; do
-    read_input user "نام کاربری / Username [$(get_env WEBPANEL_USERNAME)]: " || return 1
+    read_input user "Username [$(get_env WEBPANEL_USERNAME)]: " || return 1
     user="${user:-$(get_env WEBPANEL_USERNAME)}"; user="${user:-admin}"
     valid_web_username "$user" && break
-    err "نام کاربری باید ۳ تا ۳۲ حرف انگلیسی/عدد/._- باشد."
+    err "Username must be 3 to 32 English letters, digits, or ._- characters."
   done
-  say "۴) رمز ورود به وب‌پنل"
+  say "4) Web panel login password"
   if webpanel_configured \
-      && ! confirm "رمز وب‌پنل هم عوض شود؟ / Change password too?"; then
+      && ! confirm "Change the web panel password too?"; then
     :
   else
     ask_web_password
@@ -1095,19 +1095,19 @@ webpanel_wizard() {
   fi
   if [ -n "$domain" ] && [ "$(get_env WEBPANEL_HTTPS)" != "1" ]; then
     while true; do
-      read_input email "ایمیل برای گواهی HTTPS (اختیاری) / Email for Let's Encrypt: " || return 1
+      read_input email "Email for the Let's Encrypt HTTPS certificate (optional): " || return 1
       [ -z "$email" ] && break
       valid_email "$email" && break
-      err "ایمیل معتبر نیست؛ خالی بگذارید یا درست وارد کنید."
+      err "Invalid email; leave it empty or enter a valid one."
     done
     WEBPANEL_EMAIL_INPUT="$email"
   fi
   set_env WEBPANEL_DOMAIN "$domain"
   set_env WEBPANEL_PORT "$port"
   set_env WEBPANEL_USERNAME "$user"
-  say "۵) درگاه پرداخت زرین‌پال (اختیاری)"
-  say "   مرچنت‌آیدی زرین‌پال را وارد کنید تا پرداخت آنلاین فعال شود؛ اگر ندارید خالی بگذارید (بعداً از تنظیمات وب‌پنل هم می‌شود)."
-  read_input merchant "مرچنت زرین‌پال / Zarinpal merchant ID [$(get_env ZARINPAL_MERCHANT_ID)]: " || return 1
+  say "5) Zarinpal payment gateway (optional)"
+  say "   Enter your Zarinpal merchant ID to enable online payments; if you do not have one, leave it empty (you can add it later in the web panel settings)."
+  read_input merchant "Zarinpal merchant ID [$(get_env ZARINPAL_MERCHANT_ID)]: " || return 1
   merchant="${merchant:-$(get_env ZARINPAL_MERCHANT_ID)}"
   [ "$merchant" = "-" ] && merchant=""
   set_env ZARINPAL_MERCHANT_ID "$merchant"
@@ -1128,7 +1128,7 @@ apply_webpanel_network() {
   if ! webpanel_configured; then
     # Starting the unit without a password hash crash-loops it
     # (webpanel.py exits 2); never apply an unconfigured panel.
-    err "وب‌پنل هنوز رمز ندارد؛ اول با گزینه ۱ وب‌پنل تنظیمش کنید."
+    err "The web panel has no password yet; set it up first with web panel option 1."
     return 1
   fi
   ensure_service_user || return 1
@@ -1138,12 +1138,12 @@ apply_webpanel_network() {
   [ -n "$(get_env WEBPANEL_USERNAME)" ] || set_env WEBPANEL_USERNAME "admin"
   write_web_service
   systemctl enable tizrobot-web >/dev/null 2>&1 \
-    || err "فعال‌سازی خودکار وب‌پنل هنگام بوت ناموفق بود (systemctl enable tizrobot-web)."
+    || err "Failed to enable the web panel to start automatically at boot (systemctl enable tizrobot-web)."
   if [ -n "$domain" ] && install_nginx_certbot; then
     if [ "$(get_env WEBPANEL_HTTPS)" = "1" ] && ! https_site_valid; then
       # Stale flag from another server / deleted cert: tell the truth
       # (HTTP for now) and let setup_https below re-issue when allowed.
-      say "⚠️ گواهی HTTPS این دامنه روی این سرور پیدا نشد؛ وب‌پنل موقتاً HTTP می‌شود."
+      say "⚠️ The HTTPS certificate for this domain was not found on this server; the web panel will use HTTP temporarily."
       set_env WEBPANEL_HTTPS "0"
       set_env WEBPANEL_COOKIE_SECURE "0"
     fi
@@ -1161,7 +1161,7 @@ apply_webpanel_network() {
         close_firewall "$WEBPANEL_OLD_PORT"
       fi
     else
-      err "سایت nginx ساخته نشد؛ وب‌پنل موقتاً با آی‌پی و پورت باز می‌شود."
+      err "Failed to create the nginx site; the web panel will open via IP address and port temporarily."
       set_env WEBPANEL_HOST "0.0.0.0"
       set_env WEBPANEL_HTTPS "0"
       set_env WEBPANEL_COOKIE_SECURE "0"
@@ -1170,7 +1170,7 @@ apply_webpanel_network() {
     fi
   else
     if [ -n "$domain" ]; then
-      err "nginx نصب نشد؛ وب‌پنل با آی‌پی و پورت باز می‌شود."
+      err "nginx was not installed; the web panel will open via IP address and port."
     fi
     set_env WEBPANEL_HOST "0.0.0.0"
     set_env WEBPANEL_HTTPS "0"
@@ -1196,13 +1196,13 @@ apply_webpanel_network() {
   # Only when it is currently running — never start a stopped bot.
   if [ -f "$SERVICE_FILE" ] && systemctl is-active --quiet tizrobot 2>/dev/null; then
     systemctl restart tizrobot \
-      || err "ری‌استارت ربات برای اعمال تنظیمات وب‌پنل/مینی‌اپ ناموفق بود."
+      || err "Failed to restart the bot to apply the web panel/Mini App settings."
   fi
   print_webpanel_access
 }
 setup_webpanel() {
   if ! webpanel_configured; then
-    if confirm "وب‌پنل مدیریت هم نصب شود؟ / Install web admin panel?"; then
+    if confirm "Install the web admin panel too?"; then
       webpanel_wizard
       apply_webpanel_network "$WEBPANEL_EMAIL_INPUT"
     else
@@ -1211,7 +1211,7 @@ setup_webpanel() {
         # fail the install health check; remove it, keep settings.
         disable_webpanel_service
       fi
-      say "ℹ️ وب‌پنل نصب نشد؛ بعداً از منوی مدیریت گزینه ۱۰ می‌شود نصبش کرد."
+      say "ℹ️ Web panel not installed; you can install it later with management menu option 10."
     fi
     return 0
   fi
@@ -1268,7 +1268,7 @@ do_backup() {
   validate_layout || return 1
   local send="${1:-send}" staging="" stamp="" file="" n=0
   if [ ! -d "$DATA_DIR" ] && [ ! -f "$ENV_FILE" ]; then
-    err "چیزی برای بکاپ نیست (داده/تنظیماتی پیدا نشد)."
+    err "Nothing to back up (no data/settings found)."
     return 1
   fi
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
@@ -1300,28 +1300,28 @@ dst.close(); src.close()
 PY
       then
         rm -rf "$staging"
-        err "بکاپ دیتابیس ناموفق بود؛ بکاپ ناقص ساخته نشد."
+        err "Database backup failed; no incomplete backup was created."
         return 1
       fi
     fi
   else
-    say "⚠️ پوشه داده نیست؛ فقط تنظیمات بکاپ می‌شود."
+    say "⚠️ Data directory is missing; backing up settings only."
   fi
   if [ -d "$ENV_DIR" ]; then
     mkdir -p "$staging$ENV_DIR"
     cp -a "$ENV_DIR"/. "$staging$ENV_DIR"/ 2>/dev/null || true
   else
-    say "⚠️ پوشه تنظیمات نیست؛ فقط داده بکاپ می‌شود."
+    say "⚠️ Settings directory is missing; backing up data only."
   fi
   if ! tar -czf "$file.tmp.$$" -C "$staging" .; then
     rm -rf "$staging" "$file.tmp.$$"
-    err "ساخت فایل بکاپ ناموفق بود."
+    err "Failed to create the backup file."
     return 1
   fi
   rm -rf "$staging"
   if ! validate_backup_archive "$file.tmp.$$"; then
     rm -f "$file.tmp.$$"
-    err "بکاپ ساخته‌شده سالم نبود و حذف شد."
+    err "The created backup was not valid and was deleted."
     return 1
   fi
   mv -f "$file.tmp.$$" "$file"
@@ -1331,7 +1331,7 @@ PY
     chmod 600 "$file.sha256"
   fi
   LAST_BACKUP_FILE="$file"
-  say "💾 بکاپ ساخته شد: $file"
+  say "💾 Backup created: $file"
   if [ "$send" = "send" ]; then
     send_backup_to_admin "$file"
   fi
@@ -1355,12 +1355,12 @@ PYEOF
 )"
   fi
   if [ -z "$token" ] || [ -z "$admin_id" ]; then
-    say "ℹ️ توکن/آی‌دی عددی ادمین تنظیم نیست؛ بکاپ فقط روی سرور ماند."
+    say "ℹ️ Token/numeric admin ID is not configured; the backup was kept on the server only."
     return 0
   fi
   size="$(stat -c%s "$file" 2>/dev/null || echo 0)"
   if [ "$size" -gt 49000000 ]; then
-    say "⚠️ بکاپ بزرگ‌تر از سقف ارسال ربات تلگرام (۵۰ مگابایت) است؛ فقط روی سرور ماند: $file"
+    say "⚠️ The backup is larger than the Telegram bot upload limit (50 MB); it was kept on the server only: $file"
     return 0
   fi
   if TIZROBOT_TG_TOKEN="$token" python3 - "$admin_id" "$file" <<'PYEOF'
@@ -1371,7 +1371,7 @@ chat_id, path = sys.argv[1], Path(sys.argv[2])
 boundary = "----tizrobot" + secrets.token_hex(8)
 body = b""
 for name, value in [("chat_id", chat_id),
-                    ("caption", f"💾 بکاپ TizroBot — {path.name}")]:
+                    ("caption", f"💾 TizroBot backup — {path.name}")]:
     body += (f"--{boundary}\r\nContent-Disposition: form-data; "
              f'name="{name}"\r\n\r\n{value}\r\n').encode()
 body += (f"--{boundary}\r\nContent-Disposition: form-data; "
@@ -1387,9 +1387,9 @@ with urllib.request.urlopen(req, timeout=120) as resp:
 raise SystemExit(0 if result.get("ok") else 1)
 PYEOF
   then
-    say "📩 بکاپ در تلگرام برای ادمین فرستاده شد."
+    say "📩 Backup sent to the admin on Telegram."
   else
-    err "ارسال بکاپ به تلگرام ناموفق بود؛ فایل روی سرور هست: $file"
+    err "Failed to send the backup to Telegram; the file is on the server: $file"
   fi
   return 0
 }
@@ -1408,35 +1408,35 @@ do_restore() {
     while IFS= read -r b; do backups+=("$b"); done \
       < <(ls -t "$BACKUP_DIR"/tizrobot-backup-*.tar.gz 2>/dev/null || true)
     if [ "${#backups[@]}" -eq 0 ]; then
-      err "بکاپی در $BACKUP_DIR پیدا نشد."
-      read -r -p "مسیر فایل بکاپ / Backup file path: " file
+      err "No backup found in $BACKUP_DIR."
+      read -r -p "Backup file path: " file
     else
-      say "بکاپ‌های موجود (جدیدترین اول):"
+      say "Available backups (newest first):"
       local i=0
       for b in "${backups[@]}"; do
         i=$((i + 1)); say "  $i) $b"
       done
-      read -r -p "شماره یا مسیر فایل بکاپ / Number or path: " choice
+      read -r -p "Backup number or file path: " choice
       case "$choice" in
         ''|*[!0-9]*) file="$choice";;
         *) if [ "$choice" -ge 1 ] && [ "$choice" -le "${#backups[@]}" ]; then
              file="${backups[$((choice - 1))]}"
            else
-             err "شماره نامعتبر است."; return 1
+             err "Invalid number."; return 1
            fi;;
       esac
     fi
   fi
-  [ -n "$file" ] && [ -f "$file" ] || { err "فایل بکاپ پیدا نشد: $file"; return 1; }
+  [ -n "$file" ] && [ -f "$file" ] || { err "Backup file not found: $file"; return 1; }
   if [ -f "$file.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
     if ! (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file").sha256" >/dev/null 2>&1); then
-      err "چک‌سام بکاپ درست نیست؛ فایل خراب یا دست‌خورده است. بازیابی متوقف شد."
+      err "Backup checksum is incorrect; the file is corrupted or has been modified. Restore stopped."
       return 1
     fi
-    say "✅ چک‌سام بکاپ سالم است."
+    say "✅ Backup checksum is valid."
   fi
   validate_backup_archive "$file" || {
-    err "فایل بکاپ معتبر نیست؛ بازیابی متوقف شد."
+    err "Invalid backup file; restore stopped."
     return 1
   }
   # Staging holds the DB + token: keep it in the private
@@ -1453,7 +1453,7 @@ except TypeError:  # very old Python without extraction filters
 PY
   then
     rm -rf "$staging"
-    err "باز کردن بکاپ ناموفق بود."
+    err "Failed to extract the backup."
     return 1
   fi
   # Locate data/env inside the archive: current layout, the default
@@ -1469,16 +1469,16 @@ PY
   if [ -z "$src_env" ] && [ -f "$staging/tizrobot.env" ]; then src_env="$staging"; fi
   if [ -z "$src_data" ] && [ -z "$src_env" ]; then
     rm -rf "$staging"
-    err "داخل بکاپ نه دیتابیس پیدا شد نه تنظیمات؛ بازیابی متوقف شد."
+    err "Neither a database nor settings were found in the backup; restore stopped."
     return 1
   fi
-  [ -z "$src_data" ] && say "⚠️ بکاپ دیتابیس ندارد؛ فقط تنظیمات بازیابی می‌شود."
-  [ -z "$src_env" ] && say "⚠️ بکاپ تنظیمات ندارد؛ فقط دیتابیس بازیابی می‌شود."
-  say "♻️ بازیابی از: $file"
-  confirm "دیتابیس و تنظیمات فعلی با این بکاپ جایگزین شود؟ (قبلش از وضعیت فعلی بکاپ گرفته می‌شود) / Restore?" \
-    || { rm -rf "$staging"; say "لغو شد."; return 0; }
+  [ -z "$src_data" ] && say "⚠️ The backup has no database; restoring settings only."
+  [ -z "$src_env" ] && say "⚠️ The backup has no settings; restoring the database only."
+  say "♻️ Restoring from: $file"
+  confirm "Replace the current database and settings with this backup? (the current state will be backed up first)" \
+    || { rm -rf "$staging"; say "Cancelled."; return 0; }
   if [ -d "$DATA_DIR" ] || [ -f "$ENV_FILE" ]; then
-    do_backup nosend || { rm -rf "$staging"; err "بکاپ قبل از بازیابی ناموفق بود؛ بازیابی متوقف شد."; return 1; }
+    do_backup nosend || { rm -rf "$staging"; err "Pre-restore backup failed; restore stopped."; return 1; }
     pre_backup="$LAST_BACKUP_FILE"
   fi
   ensure_service_user || { rm -rf "$staging"; return 1; }
@@ -1521,29 +1521,29 @@ PY
   fi
   fix_permissions
   if [ ! -f "$APP_DIR/bot.py" ]; then
-    say "✅ داده و تنظیمات بازیابی شد. ربات نصب نیست؛ با گزینه ۱ نصبش کنید."
+    say "✅ Data and settings restored. The bot is not installed; install it with option 1."
     [ -n "$trash_data" ] && rm -rf "$trash_data"
     [ -n "$trash_env" ] && rm -rf "$trash_env"
     return 0
   fi
   write_service
   systemctl enable tizrobot >/dev/null 2>&1 \
-    || err "فعال‌سازی خودکار ربات هنگام بوت ناموفق بود (systemctl enable tizrobot)."
+    || err "Failed to enable the bot to start automatically at boot (systemctl enable tizrobot)."
   systemctl restart tizrobot || true
   if webpanel_configured; then
     apply_webpanel_network "" no-https
   elif [ -f "$WEB_SERVICE_FILE" ]; then
-    say "ℹ️ در تنظیمات بازیابی‌شده وب‌پنل نیست؛ سرویس وب‌پنل خاموش شد."
+    say "ℹ️ The restored settings have no web panel; the web panel service was stopped."
     disable_webpanel_service
   fi
   if health_check_all; then
     [ -n "$trash_data" ] && rm -rf "$trash_data"
     [ -n "$trash_env" ] && rm -rf "$trash_env"
-    say "✅ بازیابی تمام شد و ربات سالم است."
-    [ -n "$pre_backup" ] && say "💾 بکاپ وضعیت قبل از بازیابی: $pre_backup"
+    say "✅ Restore complete and the bot is healthy."
+    [ -n "$pre_backup" ] && say "💾 Pre-restore backup: $pre_backup"
     return 0
   fi
-  err "بعد از بازیابی ربات سالم بالا نیامد؛ وضعیت قبلی برگردانده می‌شود…"
+  err "The bot did not start up healthy after the restore; rolling back to the previous state…"
   systemctl stop tizrobot tizrobot-web 2>/dev/null || true
   if [ -n "$trash_data" ] && [ -d "$trash_data" ]; then
     rm -rf "$DATA_DIR"; mv "$trash_data" "$DATA_DIR"
@@ -1556,9 +1556,9 @@ PY
   systemctl restart tizrobot || true
   if webpanel_configured; then apply_webpanel_network "" no-https; fi
   if health_check_all; then
-    err "بازیابی ناموفق بود ولی وضعیت قبلی سالم برگشت."
+    err "Restore failed, but the previous state was restored successfully."
   else
-    err "بازیابی و برگرداندن هر دو مشکل دارند؛ لاگ‌ها را ببینید (گزینه ۸). بکاپ قبل از بازیابی: $pre_backup"
+    err "Both the restore and the rollback ran into problems; check the logs (option 8). Pre-restore backup: $pre_backup"
   fi
   return 1
 }
@@ -1584,26 +1584,26 @@ ask_token() {
   # Echoes "token<TAB>bot_username" on stdout; prompts go to stderr.
   local token="" bot_user=""
   while true; do
-    read_secret token "توکن ربات از BotFather / Bot token: " || return 1
+    read_secret token "Bot token from BotFather: " || return 1
     valid_token_format "$token" && break
-    err "فرمت توکن درست نیست (مثلاً 123456789:AA…). دوباره وارد کنید."
+    err "Invalid token format (e.g. 123456789:AA…). Please enter it again."
   done
   if bot_user="$(validate_token "$token")"; then
-    say "✅ ربات پیدا شد: @$bot_user" >&2
+    say "✅ Bot found: @$bot_user" >&2
   else
-    err "توکن تأیید نشد؛ اینترنت یا توکن را چک کنید."
-    confirm "با همین توکن ادامه بدهم؟ / Continue anyway?" || return 1
+    err "Token could not be verified; check your internet connection or the token."
+    confirm "Continue with this token anyway?" || return 1
     bot_user=""
   fi
   printf '%s\t%s' "$token" "$bot_user"
 }
 ask_admin() {
   local admin=""
-  say "ادمین: آی‌دی عددی تلگرام یا یوزرنیم (مثلاً 123456789 یا @username)" >&2
+  say "Admin: numeric Telegram ID or username (e.g. 123456789 or @username)" >&2
   while true; do
-    read_input admin "ادمین / Admin: " || return 1
+    read_input admin "Admin: " || return 1
     valid_admin "$admin" && break
-    err "ادمین معتبر نیست؛ آی‌دی عددی یا یوزرنیم تلگرام وارد کنید."
+    err "Invalid admin; enter a numeric Telegram ID or username."
   done
   printf '%s' "$admin"
 }
@@ -1622,7 +1622,7 @@ ask_token_admin() {
   pair="$(ask_token)" || return 1
   token="${pair%%$'\t'*}"; bot_user="${pair##*$'\t'}"
   admin="$(ask_admin)"
-  read_input shop "اسم فروشگاه / Shop name [$(get_env SHOP_NAME)]: " || return 1
+  read_input shop "Shop name [$(get_env SHOP_NAME)]: " || return 1
   shop="${shop:-$(get_env SHOP_NAME)}"; shop="${shop:-TizroBot}"
   mkdir -p "$ENV_DIR" "$DATA_DIR"
   touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
@@ -1641,8 +1641,8 @@ do_install() {
   validate_layout || return 1
   check_systemd || return 1
   if installed; then
-    say "TizroBot قبلاً نصب شده است. برای به‌روزرسانی گزینه ۲ را بزنید."
-    confirm "نصب دوباره (تنظیمات و دیتابیس حفظ می‌شود)؟ / Reinstall?" || return 0
+    say "TizroBot is already installed. To update, choose option 2."
+    confirm "Reinstall (settings and database will be kept)?" || return 0
   fi
   install_packages || return 1
   ensure_service_user || return 1
@@ -1655,7 +1655,7 @@ do_install() {
   if [ ! -f "$ENV_FILE" ] || ! grep -q '^BOT_TOKEN=.' "$ENV_FILE"; then
     ask_token_admin || return 1
   else
-    say "ℹ️ تنظیمات قبلی (توکن/ادمین) حفظ شد."
+    say "ℹ️ Previous settings (token/admin) were kept."
     set_env BOT_DB "$DATA_DIR/bot.db"
     set_env ADMINS_FILE "$DATA_DIR/admins.json"
     set_env BOT_LOCK "$DATA_DIR/bot.lock"
@@ -1664,23 +1664,23 @@ do_install() {
   install_cli_command || true
   write_service
   systemctl enable tizrobot >/dev/null 2>&1 \
-    || { err "فعال‌سازی سرویس ربات ناموفق بود (systemctl enable tizrobot)."; return 1; }
+    || { err "Failed to enable the bot service (systemctl enable tizrobot)."; return 1; }
   setup_webpanel
   systemctl restart tizrobot
   fix_permissions
   if ! health_check_all; then
-    err "نصب انجام شد ولی ربات سالم بالا نیامد؛ لاگ بالا را چک کنید (توکن/اینترنت). بعد از رفع مشکل گزینه ۴ (ری‌استارت) را بزنید."
+    err "Installation finished but the bot did not start up healthy; check the log above (token/internet). After fixing the problem, choose option 4 (Restart)."
     return 1
   fi
   say ""
-  say "✅ نصب تمام شد و ربات سالم است."
+  say "✅ Installation complete and the bot is healthy."
   if [ "$CLI_OK" = "1" ]; then
-    say "   از این به بعد هر وقت روی سرور بنویسید: tizrobot"
-    say "   منوی مدیریت باز می‌شود (مثلاً: tizrobot update ،tizrobot status ،tizrobot logs ،tizrobot backup ،tizrobot webpanel)."
+    say "   From now on, whenever you type this on the server: tizrobot"
+    say "   the management menu opens (e.g. tizrobot update, tizrobot status, tizrobot logs, tizrobot backup, tizrobot webpanel)."
   else
-    say "   برای مدیریت: sudo bash $APP_DIR/install.sh"
+    say "   To manage TizroBot: sudo bash $APP_DIR/install.sh"
   fi
-  say "   در ربات «⚙️ تنظیمات مدیریت» را بزنید و پنل سنایی، کارت، کانال و پشتیبانی را وارد کنید تا فروش واقعی شروع شود."
+  say "   In the bot, open the admin settings and enter your Sanaei panel, card, channel, and support details to start real sales."
   if webpanel_configured; then print_webpanel_access; fi
 }
 
@@ -1725,7 +1725,7 @@ apply_or_disable_web() {
     apply_webpanel_network "" no-https
   elif [ -f "$WEB_SERVICE_FILE" ]; then
     # Unit without a password hash crash-loops; remove, keep settings.
-    say "ℹ️ وب‌پنل تنظیم نیست؛ سرویس وب‌پنل خاموش شد."
+    say "ℹ️ The web panel is not configured; the web panel service was stopped."
     disable_webpanel_service
   fi
 }
@@ -1736,7 +1736,7 @@ do_update() {
   need_root
   validate_layout || return 1
   check_systemd || return 1
-  installed || { err "هنوز نصب نشده است؛ اول گزینه ۱."; return 1; }
+  installed || { err "Not installed yet; choose option 1 first."; return 1; }
   # Repair/refresh base packages too: a new version may need a package
   # the old one did not, and apt is skipped when everything is present.
   install_packages || return 1
@@ -1746,18 +1746,18 @@ do_update() {
   snapshot="$staging/snapshot"
   if [ -d "$APP_DIR/.git" ] && command -v git >/dev/null 2>&1; then
     if [ -n "$(git_app status --porcelain 2>/dev/null)" ]; then
-      say "⚠️ در پوشه نصب تغییر دستی هست؛ آپدیت آن‌ها را بازنویسی می‌کند."
-      confirm "ادامه بدهم؟ / Continue?" || { rm -rf "$staging"; return 0; }
+      say "⚠️ There are manual changes in the install directory; the update will overwrite them."
+      confirm "Continue?" || { rm -rf "$staging"; return 0; }
     fi
     git_head_old="$(git_app rev-parse HEAD 2>/dev/null || true)"
     if ! git_app fetch --prune origin >&2; then
       if [ -f "$SCRIPT_DIR/bot.py" ] && [ "$SCRIPT_DIR" != "$APP_DIR" ]; then
-        say "⚠️ آپدیت از گیت‌هاب ناموفق بود؛ از فایل‌های همین پوشه آپدیت می‌کنم."
+        say "⚠️ Update from GitHub failed; updating from the files in this directory instead."
         src="$SCRIPT_DIR"
         git_ref=""
       else
         rm -rf "$staging"
-        err "آپدیت از گیت‌هاب ناموفق بود؛ نسخه فعلی دست‌نخورده ماند."
+        err "Update from GitHub failed; the current version was left untouched."
         return 1
       fi
     fi
@@ -1773,7 +1773,7 @@ do_update() {
       mkdir -p "$staging/src"
       if ! git_app archive "$git_ref" | tar -x -C "$staging/src"; then
         rm -rf "$staging"
-        err "استخراج نسخه جدید ناموفق بود؛ نسخه فعلی دست‌نخورده ماند."
+        err "Failed to extract the new version; the current version was left untouched."
         return 1
       fi
       src="$staging/src"
@@ -1785,7 +1785,7 @@ do_update() {
   fi
   if ! validate_source "$src"; then
     rm -rf "$staging"; cleanup_fetch_tmp "$src"
-    err "نسخه جدید سالم نیست؛ آپدیت انجام نشد و نسخه فعلی سر جایش است."
+    err "The new version is not valid; the update was not applied and the current version remains in place."
     return 1
   fi
   if cmp -s "$src/bot.py" "$APP_DIR/bot.py" \
@@ -1793,15 +1793,15 @@ do_update() {
       && cmp -s "$src/install.sh" "$APP_DIR/install.sh"; then
     rm -rf "$staging"; cleanup_fetch_tmp "$src"
     install_cli_command || true
-    say "✅ همین حالا آخرین نسخه نصب است؛ آپدیتی لازم نیست. مدیریت: tizrobot"
+    say "✅ The latest version is already installed; no update needed. Manage with: tizrobot"
     return 0
   fi
   do_backup nosend || {
     rm -rf "$staging"; cleanup_fetch_tmp "$src"
-    err "بکاپ قبل از آپدیت ناموفق بود؛ آپدیت متوقف شد."
+    err "Pre-update backup failed; update stopped."
     return 1
   }
-  say "💾 بکاپ قبل از آپدیت: $LAST_BACKUP_FILE"
+  say "💾 Pre-update backup: $LAST_BACKUP_FILE"
   snapshot_app "$snapshot"
   if ! copy_app "$src"; then
     # A half-copied tree (some files new, some old) must not be left
@@ -1809,7 +1809,7 @@ do_update() {
     restore_app_snapshot "$snapshot"
     fix_permissions
     rm -rf "$staging"; cleanup_fetch_tmp "$src"
-    err "کپی نسخه جدید ناموفق بود؛ نسخه قبلی سر جایش ماند."
+    err "Failed to copy the new version; the previous version remains in place."
     return 1
   fi
   cleanup_fetch_tmp "$src"
@@ -1828,10 +1828,10 @@ do_update() {
       fix_permissions
     fi
     rm -rf "$staging"
-    say "✅ آپدیت شد و ربات سالم است. تنظیمات و دیتابیس حفظ شد. مدیریت: tizrobot"
+    say "✅ Updated and the bot is healthy. Settings and database were kept. Manage with: tizrobot"
     return 0
   fi
-  err "نسخه جدید سالم بالا نیامد؛ بازگردانی خودکار به نسخه قبلی…"
+  err "The new version did not start up healthy; automatic rollback to the previous version…"
   restore_app_snapshot "$snapshot"
   if [ -n "$git_head_old" ]; then
     git_app reset --soft "$git_head_old" >/dev/null 2>&1 || true
@@ -1842,9 +1842,9 @@ do_update() {
   apply_or_disable_web
   rm -rf "$staging"
   if health_check_all; then
-    err "آپدیت ناموفق بود ولی نسخه قبلی سالم برگشت و ربات کار می‌کند."
+    err "Update failed, but the previous version was restored successfully and the bot is working."
   else
-    err "آپدیت و بازگردانی هر دو مشکل دارند؛ لاگ‌ها را ببینید (گزینه ۸). بکاپ قبل از آپدیت: $LAST_BACKUP_FILE"
+    err "Both the update and the rollback ran into problems; check the logs (option 8). Pre-update backup: $LAST_BACKUP_FILE"
   fi
   return 1
 }
@@ -1853,9 +1853,9 @@ do_update() {
 do_remove() {
   need_root
   validate_layout || return 1
-  any_artifact || { err "نصبی پیدا نشد."; return 1; }
+  any_artifact || { err "No installation found."; return 1; }
   local port=""; port="$(get_env WEBPANEL_PORT)"; port="${port:-8765}"
-  confirm "ربات و سرویس حذف شود؟ / Remove TizroBot?" || return 0
+  confirm "Remove the bot and its service?" || return 0
   systemctl stop tizrobot tizrobot-web 2>/dev/null || true
   systemctl disable tizrobot tizrobot-web 2>/dev/null || true
   systemctl reset-failed tizrobot tizrobot-web 2>/dev/null || true
@@ -1868,15 +1868,15 @@ do_remove() {
   close_firewall "$port"
   safe_dir_guard "$APP_DIR" "APP_DIR" || return 1
   rm -rf "$APP_DIR"
-  if confirm "دیتابیس و تنظیمات (توکن) هم حذف شود؟ / Delete data and settings too?"; then
+  if confirm "Delete the database and settings (token) too?"; then
     safe_dir_guard "$DATA_DIR" "DATA_DIR" || return 1
     safe_dir_guard "$ENV_DIR" "ENV_DIR" || return 1
     rm -rf "$DATA_DIR" "$ENV_DIR"
-    say "🗑 همه‌چیز حذف شد. بکاپ‌ها در $BACKUP_DIR ماندند (حاوی توکن‌اند؛ دستی پاکشان کنید اگر لازم نیست)."
+    say "🗑 Everything was deleted. Backups remain in $BACKUP_DIR (they contain the token; delete them manually if you no longer need them)."
   else
-    say "🗑 ربات حذف شد؛ دیتابیس و تنظیمات نگه داشته شد تا نصب بعدی همان‌ها را بردارد."
+    say "🗑 Bot removed; the database and settings were kept so the next install can reuse them."
   fi
-  say "ℹ️ کاربر سیستمی $SERVICE_USER و بکاپ‌ها نگه داشته شدند."
+  say "ℹ️ The system user $SERVICE_USER and the backups were kept."
 }
 
 # ---------------------------------------------------------------- run control
@@ -1884,25 +1884,25 @@ do_restart() {
   need_root
   validate_layout || return 1
   check_systemd || return 1
-  installed || { err "هنوز نصب نشده است؛ اول گزینه ۱."; return 1; }
+  installed || { err "Not installed yet; choose option 1 first."; return 1; }
   ensure_service_user || return 1
   fix_permissions
-  systemctl restart tizrobot || { err "ری‌استارت ربات ناموفق بود."; return 1; }
+  systemctl restart tizrobot || { err "Failed to restart the bot."; return 1; }
   if [ -f "$WEB_SERVICE_FILE" ]; then
-    systemctl restart tizrobot-web || err "ری‌استارت وب‌پنل ناموفق بود."
+    systemctl restart tizrobot-web || err "Failed to restart the web panel."
   fi
-  health_check_all && say "🔄 ری‌استارت شد و سالم است."
+  health_check_all && say "🔄 Restarted and healthy."
 }
 do_start() {
   need_root
   validate_layout || return 1
   check_systemd || return 1
-  installed || { err "هنوز نصب نشده است؛ اول گزینه ۱."; return 1; }
+  installed || { err "Not installed yet; choose option 1 first."; return 1; }
   ensure_service_user || return 1
   fix_permissions
-  systemctl start tizrobot || { err "روشن کردن ربات ناموفق بود."; return 1; }
+  systemctl start tizrobot || { err "Failed to start the bot."; return 1; }
   [ -f "$WEB_SERVICE_FILE" ] && { systemctl start tizrobot-web || true; }
-  health_check_all && say "▶️ روشن شد و سالم است."
+  health_check_all && say "▶️ Started and healthy."
 }
 do_stop() {
   need_root
@@ -1911,21 +1911,21 @@ do_stop() {
   [ -f "$SERVICE_FILE" ] && units+=(tizrobot)
   [ -f "$WEB_SERVICE_FILE" ] && units+=(tizrobot-web)
   if [ "${#units[@]}" -eq 0 ]; then
-    err "سرویسی نصب نیست."
+    err "No service is installed."
     return 1
   fi
   systemctl stop "${units[@]}" 2>/dev/null || true
-  say "⏹ خاموش شد. (موقتی است؛ بعد از ری‌استارت سرور خودکار روشن می‌شود. برای خاموشی دائمی از حذف/غیرفعال‌کردن وب‌پنل استفاده کنید.)"
+  say "⏹ Stopped. (This is temporary; it will start automatically after a server restart. For a permanent shutdown, use Remove or disable the web panel.)"
 }
 do_start_stop() {
   need_root
-  say "۱) روشن کردن ربات و وب‌پنل / Start"
-  say "۲) خاموش کردن ربات و وب‌پنل / Stop"
-  local choice=""; read -r -p "انتخاب / Choice: " choice
+  say "1) Start the bot and web panel"
+  say "2) Stop the bot and web panel"
+  local choice=""; read -r -p "Choice: " choice
   case "$choice" in
     1) do_start;;
     2) do_stop;;
-    *) err "انتخاب نامعتبر."; return 1;;
+    *) err "Invalid choice."; return 1;;
   esac
 }
 do_status() {
@@ -1941,21 +1941,21 @@ do_status() {
       state="${state:-unknown}"; enabled="${enabled:-unknown}"; pid="${pid:-0}"
       say "● $unit: $state (enabled: $enabled, PID: $pid)"
     else
-      say "○ $unit: نصب نیست"
+      say "○ $unit: not installed"
     fi
   done
   if webpanel_configured; then
     print_webpanel_access
   else
-    say "🌐 وب‌پنل نصب نیست (گزینه ۱۰ منو)."
+    say "🌐 Web panel is not installed (menu option 10)."
   fi
   latest="$(ls -t "$BACKUP_DIR"/tizrobot-backup-*.tar.gz 2>/dev/null | head -n 1 || true)"
   if [ -n "$latest" ]; then
-    say "💾 آخرین بکاپ: $latest"
+    say "💾 Latest backup: $latest"
   else
-    say "💾 هنوز بکاپی گرفته نشده (گزینه ۶ منو)."
+    say "💾 No backup has been taken yet (menu option 6)."
   fi
-  say "🩺 برای بررسی کامل سلامت: tizrobot health — منوی مدیریت: tizrobot"
+  say "🩺 For a full health check: tizrobot health — management menu: tizrobot"
 }
 do_logs() {
   # do_logs [LINES|-f]
@@ -1964,12 +1964,12 @@ do_logs() {
   [ -f "$SERVICE_FILE" ] && units+=(-u tizrobot)
   [ -f "$WEB_SERVICE_FILE" ] && units+=(-u tizrobot-web)
   if [ "${#units[@]}" -eq 0 ]; then
-    err "سرویسی نصب نیست."
+    err "No service is installed."
     return 1
   fi
   case "$arg" in
     -f|--follow) journalctl "${units[@]}" -n 50 -f --no-pager || true;;
-    ''|*[!0-9]*) err "تعداد خط لاگ باید عدد باشد (یا -f برای دنبال‌کردن زنده)."; return 1;;
+    ''|*[!0-9]*) err "The number of log lines must be a number (or -f to follow live)."; return 1;;
     *) journalctl "${units[@]}" -n "$arg" --no-pager || true;;
   esac
 }
@@ -1978,12 +1978,12 @@ do_logs() {
 do_change_token_admin() {
   need_root
   validate_layout || return 1
-  [ -f "$ENV_FILE" ] || { err "هنوز نصب نشده است."; return 1; }
-  say "۱) تغییر توکن / Change token"
-  say "۲) تغییر ادمین / Change admin"
-  say "۳) هر دو / Both"
-  local choice=""; read -r -p "انتخاب / Choice: " choice
-  case "$choice" in 1|2|3) ;; *) err "انتخاب نامعتبر؛ چیزی عوض نشد."; return 1;; esac
+  [ -f "$ENV_FILE" ] || { err "Not installed yet."; return 1; }
+  say "1) Change token"
+  say "2) Change admin"
+  say "3) Both"
+  local choice=""; read -r -p "Choice: " choice
+  case "$choice" in 1|2|3) ;; *) err "Invalid choice; nothing was changed."; return 1;; esac
   local pair="" token="" bot_user="" admin=""
   if [ "$choice" = "1" ] || [ "$choice" = "3" ]; then
     pair="$(ask_token)" || return 1
@@ -2003,18 +2003,18 @@ do_change_token_admin() {
   fi
   fix_permissions
   if installed; then
-    systemctl restart tizrobot || { err "ری‌استارت ربات ناموفق بود."; return 1; }
+    systemctl restart tizrobot || { err "Failed to restart the bot."; return 1; }
     # The web panel imports bot.py (token/admin) at startup too:
     # without a restart it keeps sending with the old token.
     if [ -f "$WEB_SERVICE_FILE" ]; then
-      systemctl restart tizrobot-web || err "ری‌استارت وب‌پنل ناموفق بود."
+      systemctl restart tizrobot-web || err "Failed to restart the web panel."
     fi
     health_check_all || {
-      err "ذخیره شد ولی ربات سالم بالا نیامد؛ توکن/اینترنت را چک کنید."
+      err "Saved, but the bot did not start up healthy; check the token/internet connection."
       return 1
     }
   fi
-  say "✅ ذخیره شد و ربات سالم است."
+  say "✅ Saved and the bot is healthy."
 }
 
 # ---------------------------------------------------------------- web panel menu
@@ -2022,17 +2022,17 @@ do_webpanel() {
   need_root
   validate_layout || return 1
   check_systemd || return 1
-  installed || { err "هنوز نصب نشده است؛ اول گزینه ۱."; return 1; }
+  installed || { err "Not installed yet; choose option 1 first."; return 1; }
   ensure_service_user || return 1
-  say "۱) نصب/تنظیم وب‌پنل (زیردامنه، پورت، نام کاربری، رمز) / Setup"
-  say "۲) خاموش کردن وب‌پنل / Disable"
-  say "۳) تغییر رمز وب‌پنل / Change password"
-  say "۴) تغییر پورت / Change port"
-  say "۵) تغییر زیردامنه/دامنه / Change subdomain"
-  say "۶) تغییر نام کاربری / Change username"
-  say "۷) وضعیت و لینک وب‌پنل / Status & link"
-  say "۸) تلاش دوباره برای HTTPS / Retry HTTPS"
-  local choice=""; read -r -p "انتخاب / Choice: " choice
+  say "1) Install/set up the web panel (subdomain, port, username, password)"
+  say "2) Disable the web panel"
+  say "3) Change web panel password"
+  say "4) Change port"
+  say "5) Change subdomain/domain"
+  say "6) Change username"
+  say "7) Web panel status & link"
+  say "8) Retry HTTPS"
+  local choice=""; read -r -p "Choice: " choice
   case "$choice" in
     1) webpanel_wizard
        apply_webpanel_network "$WEBPANEL_EMAIL_INPUT"
@@ -2040,15 +2040,15 @@ do_webpanel() {
     2) local port=""; port="$(get_env WEBPANEL_PORT)"; port="${port:-8765}"
        disable_webpanel_service
        close_firewall "$port"
-       say "⏹ وب‌پنل خاموش شد. (تنظیماتش نگه داشته شد؛ با گزینه ۱ دوباره روشن می‌شود.)";;
+       say "⏹ Web panel disabled. (Its settings were kept; enable it again with option 1.)";;
     3) ask_web_password
        if [ -f "$WEB_SERVICE_FILE" ]; then
          systemctl restart tizrobot-web || true
          health_check_unit tizrobot-web "$(get_env WEBPANEL_PORT)" || true
        else
-         say "ℹ️ وب‌پنل الان خاموش است؛ رمز جدید ذخیره شد و موقع روشن‌کردن اعمال می‌شود."
+         say "ℹ️ The web panel is currently disabled; the new password was saved and will apply when it is enabled."
        fi
-       say "✅ رمز وب‌پنل عوض شد."; print_webpanel_access;;
+       say "✅ Web panel password changed."; print_webpanel_access;;
     4) WEBPANEL_OLD_PORT="$(get_env WEBPANEL_PORT)"
        local port=""
        port="$(ask_webpanel_port "$WEBPANEL_OLD_PORT")"
@@ -2057,22 +2057,22 @@ do_webpanel() {
          apply_webpanel_network "" no-https
          health_check_unit tizrobot-web "$port" || true
        else
-         say "ℹ️ وب‌پنل نصب نیست؛ پورت ذخیره شد و موقع نصب اعمال می‌شود."
+         say "ℹ️ The web panel is not installed; the port was saved and will apply when it is installed."
        fi
-       say "✅ پورت وب‌پنل: $port";;
+       say "✅ Web panel port: $port";;
     5) local domain="" email="" current=""
        current="$(get_env WEBPANEL_DOMAIN)"
        WEBPANEL_OLD_PORT="$(get_env WEBPANEL_PORT)"
-       say "زیردامنه جدید (مثلاً panel.example.com)؛ رکورد A آن باید به آی‌پی سرور ($(public_ip)) اشاره کند."
-       say "برای حذف دامنه و برگشت به آی‌پی و پورت، - بزنید."
+       say "New subdomain (e.g. panel.example.com); its A record must point to the server IP ($(public_ip))."
+       say "To remove the domain and go back to IP address and port, enter -."
        while true; do
-         read_input domain "زیردامنه / Subdomain [$current]: " || return 1
+         read_input domain "Subdomain [$current]: " || return 1
          [ -z "$domain" ] && domain="$current"
          [ "$domain" = "-" ] && domain=""
          domain="$(normalize_domain "$domain")"
          [ -z "$domain" ] && break
          valid_domain "$domain" && break
-         err "دامنه معتبر نیست؛ مثلاً panel.example.com"
+         err "Invalid domain; e.g. panel.example.com"
        done
        if [ "$domain" != "$current" ]; then
          set_env WEBPANEL_HTTPS "0"
@@ -2081,48 +2081,48 @@ do_webpanel() {
        set_env WEBPANEL_DOMAIN "$domain"
        if [ -n "$domain" ] && [ "$(get_env WEBPANEL_HTTPS)" != "1" ]; then
          while true; do
-           read_input email "ایمیل برای گواهی HTTPS (اختیاری) / Email: " || return 1
+           read_input email "Email for the HTTPS certificate (optional): " || return 1
            [ -z "$email" ] && break
            valid_email "$email" && break
-           err "ایمیل معتبر نیست؛ خالی بگذارید یا درست وارد کنید."
+           err "Invalid email; leave it empty or enter a valid one."
          done
        fi
        webpanel_configured || ask_web_password
        apply_webpanel_network "$email"
        health_check_unit tizrobot-web "$(get_env WEBPANEL_PORT)" || true
-       say "✅ دامنه وب‌پنل تنظیم شد.";;
+       say "✅ Web panel domain set.";;
     6) local user=""
        while true; do
-         read_input user "نام کاربری جدید / New username [$(get_env WEBPANEL_USERNAME)]: " || return 1
+         read_input user "New username [$(get_env WEBPANEL_USERNAME)]: " || return 1
          user="${user:-$(get_env WEBPANEL_USERNAME)}"; user="${user:-admin}"
          valid_web_username "$user" && break
-         err "نام کاربری باید ۳ تا ۳۲ حرف انگلیسی/عدد/._- باشد."
+         err "Username must be 3 to 32 English letters, digits, or ._- characters."
        done
        set_env WEBPANEL_USERNAME "$user"
        if [ -f "$WEB_SERVICE_FILE" ]; then
          systemctl restart tizrobot-web || true
          health_check_unit tizrobot-web "$(get_env WEBPANEL_PORT)" || true
        fi
-       say "✅ نام کاربری وب‌پنل: $user"; print_webpanel_access;;
+       say "✅ Web panel username: $user"; print_webpanel_access;;
     7) do_status;;
     8) local domain="" email=""
        domain="$(get_env WEBPANEL_DOMAIN)"
        if [ -z "$domain" ]; then
-         err "دامنه‌ای تنظیم نیست؛ اول با گزینه ۵ زیردامنه وصل کنید."
+         err "No domain is set; connect a subdomain first with option 5."
          return 1
        fi
        if [ "$(get_env WEBPANEL_HTTPS)" = "1" ] && https_site_valid; then
-         say "✅ HTTPS همین حالا فعال است: https://$domain"
+         say "✅ HTTPS is already active: https://$domain"
          return 0
        fi
        webpanel_configured || ask_web_password
-       read_input email "ایمیل برای گواهی HTTPS (اختیاری) / Email: " || return 1
+       read_input email "Email for the HTTPS certificate (optional): " || return 1
        if [ -n "$email" ] && ! valid_email "$email"; then
-         err "ایمیل معتبر نیست."; return 1
+         err "Invalid email."; return 1
        fi
        apply_webpanel_network "$email"
        health_check_unit tizrobot-web "$(get_env WEBPANEL_PORT)" || true;;
-    *) err "انتخاب نامعتبر."; return 1;;
+    *) err "Invalid choice."; return 1;;
   esac
 }
 
@@ -2134,38 +2134,38 @@ menu() {
 ==============================
        TizroBot Manager
 ==============================
-  1) نصب ربات        Install
-  2) آپدیت           Update
-  3) حذف             Remove
-  4) ری‌استارت       Restart
-  5) وضعیت           Status
-  6) بکاپ            Backup
-  7) تغییر توکن/ادمین Change token/admin
-  8) لاگ خطاها       Logs
-  9) روشن/خاموش      Start/Stop
- 10) وب‌پنل مدیریت   Web panel
- 11) بازیابی بکاپ    Restore
-  0) خروج            Exit
+  1) Install
+  2) Update
+  3) Remove
+  4) Restart
+  5) Status
+  6) Backup
+  7) Change token/admin
+  8) Logs
+  9) Start/Stop
+ 10) Web panel
+ 11) Restore backup
+  0) Exit
 EOF
     local choice=""
-    read -r -p "یک شماره انتخاب کنید / Choose: " choice || exit 0
+    read -r -p "Choose a number: " choice || exit 0
     # Each action runs in a subshell: a failure (or exit) inside one
     # action reports and returns to the menu instead of killing it,
     # while set -e still applies inside the action itself.
     case "$choice" in
-      1) (run_action do_install) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      2) (run_action do_update) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      3) (run_action do_remove) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      4) (run_action do_restart) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      5) (do_status) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      6) (run_action do_backup) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      7) (run_action do_change_token_admin) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      8) (do_logs) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      9) (run_action do_start_stop) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      10) (run_action do_webpanel) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      11) (run_action do_restore) || err "عملیات ناموفق بود؛ پیام بالا را ببینید.";;
-      0) say "خداحافظ 👋"; exit 0;;
-      *) err "شماره نامعتبر است.";;
+      1) (run_action do_install) || err "Operation failed; see the message above.";;
+      2) (run_action do_update) || err "Operation failed; see the message above.";;
+      3) (run_action do_remove) || err "Operation failed; see the message above.";;
+      4) (run_action do_restart) || err "Operation failed; see the message above.";;
+      5) (do_status) || err "Operation failed; see the message above.";;
+      6) (run_action do_backup) || err "Operation failed; see the message above.";;
+      7) (run_action do_change_token_admin) || err "Operation failed; see the message above.";;
+      8) (do_logs) || err "Operation failed; see the message above.";;
+      9) (run_action do_start_stop) || err "Operation failed; see the message above.";;
+      10) (run_action do_webpanel) || err "Operation failed; see the message above.";;
+      11) (run_action do_restore) || err "Operation failed; see the message above.";;
+      0) say "Goodbye 👋"; exit 0;;
+      *) err "Invalid number.";;
     esac
   done
 }
@@ -2192,7 +2192,7 @@ case "${1:-menu}" in
   stop) do_stop;;
   -h|--help|help)
     say "Usage: tizrobot [menu|install|update|uninstall|restart|status|backup|restore [FILE]|change|logs [LINES|-f]|webpanel|health|start|stop]"
-    say "بدون دستور، منوی مدیریت باز می‌شود. / With no command, the management menu opens.";;
-  *) err "دستور نامعتبر. --help را ببینید."; exit 1;;
+    say "With no command, the management menu opens.";;
+  *) err "Invalid command. See --help."; exit 1;;
 esac
 fi
