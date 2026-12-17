@@ -1,0 +1,28 @@
+[Unit]
+Description=TizroBot Telegram VPN sales bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tizrobot
+Group=tizrobot
+WorkingDirectory=/opt/tizrobot
+EnvironmentFile=/etc/tizrobot/tizrobot.env
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 LANG=C.UTF-8
+ExecStart=/usr/bin/python3 /opt/tizrobot/bot.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/tizrobot
+
+[Install]
+WantedBy=multi-user.target

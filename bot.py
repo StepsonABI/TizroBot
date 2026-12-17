@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import html
-"""NexusShop — Telegram VPN sales bot (long polling) for a Sanaei / 3x-ui panel.
+"""TizroBot — Telegram VPN sales bot (long polling) for a Sanaei / 3x-ui panel.
 
 Stdlib only. Secrets come from environment variables, never from chat:
   BOT_TOKEN,
@@ -80,7 +80,7 @@ def is_admin(user_id):
 def notify_admin(text, rows=None):
     if ADMIN_ID:
         send(ADMIN_ID, text, rows)
-SHOP_NAME = env("SHOP_NAME", "NexusShop")
+SHOP_NAME = env("SHOP_NAME", "TizroBot")
 CARD_NUMBER = env("CARD_NUMBER")
 CARD_HOLDER = env("CARD_HOLDER")
 SUPPORT_USERNAME = env("SUPPORT_USERNAME").lstrip("@")
@@ -931,7 +931,7 @@ def send_db_backup(conn, chat_id, caption, thread_id=None):
     import tempfile
     stamp = time.strftime("%Y%m%d-%H%M", time.gmtime(time.time() + 3 * 3600 + 1800))
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / f"nexusshop-backup-{stamp}.db"
+        path = Path(tmp) / f"tizrobot-backup-{stamp}.db"
         dest = sqlite3.connect(path)
         try:
             conn.backup(dest)
@@ -944,7 +944,7 @@ def restore_db_backup(conn, path):
     """Replace the live DB with a validated backup file.
 
     Returns {table: row_count}. Raises ValueError for anything that is
-    not a healthy NexusShop database; the live DB is untouched then. The
+    not a healthy TizroBot database; the live DB is untouched then. The
     polling offset is kept at its newest value so restoring an old
     backup cannot replay already-processed updates (double payments).
     """
@@ -962,7 +962,7 @@ def restore_db_backup(conn, path):
             "SELECT name FROM sqlite_master WHERE type='table'")}
         required = {"users", "orders", "settings", "plans", "state"}
         if not required.issubset(tables):
-            raise ValueError("backup is not a NexusShop database")
+            raise ValueError("backup is not a TizroBot database")
         # A file with the right table names but wrong columns would
         # replace the live DB and then crash every handler; migrations
         # only add columns, they cannot repair a missing core column.
@@ -976,7 +976,7 @@ def restore_db_backup(conn, path):
         for table, columns in core_columns.items():
             present = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
             if not columns.issubset(present):
-                raise ValueError("backup is not a NexusShop database")
+                raise ValueError("backup is not a TizroBot database")
         counts = {t: src.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
                   for t in sorted(required)}
         try:
@@ -1839,14 +1839,14 @@ def _add_client_exact(conn, panel, order, plan, index, taken):
     Only a real collision (same name already delivered on this panel, or
     the panel itself rejecting it as duplicate/invalid) moves to
     ``name-2``, ``name-3`` ...; if the panel rejects the characters
-    outright, fall back to a sanitised form, then ``nexusshop-<order>``, so a
+    outright, fall back to a sanitised form, then ``tizrobot-<order>``, so a
     paid order still delivers instead of failing on the name."""
-    exact = exact_service_name(order["service_name"]) or f"nexusshop-{order['id']}"
+    exact = exact_service_name(order["service_name"]) or f"tizrobot-{order['id']}"
     bases = [exact]
     sanitised = "".join(c for c in exact if c.isalnum() or c in "-_")[:60]
     if sanitised and sanitised != exact:
         bases.append(sanitised)
-    fallback = f"nexusshop-{order['id']}"
+    fallback = f"tizrobot-{order['id']}"
     if fallback not in bases:
         bases.append(fallback)
     last_exc = None
@@ -3453,7 +3453,7 @@ def handle_admin_callback(conn, chat_id, user_id, data):
         report_group_menu(conn, chat_id)
     elif data == "adm:report_test":
         if get_setting(conn, "report_chat_id"):
-            report_event(conn, "🧪 گزارش تستی NexusShop — اتصال گروه گزارش سالم است ✅",
+            report_event(conn, "🧪 گزارش تستی TizroBot — اتصال گروه گزارش سالم است ✅",
                          category="daily")
             send(chat_id, "گزارش تستی به تاپیک «📊 گزارش روزانه» فرستاده شد ✅",
                  [[btn("⬅️ بازگشت", "adm:report_group")]])
@@ -4957,7 +4957,7 @@ def handle_callback(conn, cb):
             gb_left = (total - used) / GB if total else 0
             remaining = (order["expires_at"] or int(time.time())) - int(time.time())
             days_left = max(1, -(-remaining // 86400))
-            email = f"nexusshop-{oid}-r{secrets.token_hex(2)}"
+            email = f"tizrobot-{oid}-r{secrets.token_hex(2)}"
             plan = get_plans(conn).get(order["plan_id"], {})
             link, sub = panel.add_client(email, gb_left, int(days_left), user["id"],
                                          inbound_id=plan.get("inbound_id"),
