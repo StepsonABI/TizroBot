@@ -1,4 +1,4 @@
-# V2Shop
+# NexusShop
 
 ربات تلگرامی فروش فیلترشکن (کانفیگ و اشتراک) برای پنل سنایی / 3x-ui — با مینی‌اپ فروشگاه، درگاه پرداخت آنلاین زرین‌پال و وب‌پنل مدیریت پیشرفته روی سرور خودتان.
 
@@ -23,8 +23,8 @@
 ## نصب با یک دستور
 
 ```bash
-git clone https://github.com/StepsonABI/V2Shop.git
-cd V2Shop
+git clone https://github.com/StepsonABI/NexusShop.git
+cd NexusShop
 sudo bash install.sh
 ```
 
@@ -48,7 +48,7 @@ sudo bash install.sh
 گزینه ۱ را بزنید؛ اسکریپت توکن ربات، ادمین (آی‌دی عددی یا یوزرنیم) و اسم فروشگاه را می‌پرسد، پیش‌نیازها را نصب می‌کند و ربات را با systemd روشن می‌کند تا بعد از ری‌استارت سرور هم خودکار بالا بیاید. بعدش مراحل ساخت وب‌پنل را هم می‌پرسد: **زیردامنه** (اختیاری، مثلاً `panel.example.com`)، **پورت**، **نام کاربری** و **رمز** وب‌پنل (فقط هش رمز ذخیره می‌شود). در پایان نصب، لینک وب‌پنل و نام کاربری روی صفحه چاپ می‌شود.
 
 > اگر اسکریپت را مستقیم دانلود می‌کنید، آدرس ریپو را بدهید:
-> `V2SHOP_REPO=https://github.com/StepsonABI/V2Shop.git sudo -E bash install.sh`
+> `NEXUSSHOP_REPO=https://github.com/StepsonABI/NexusShop.git sudo -E bash install.sh`
 
 ## بعد از نصب
 
@@ -106,30 +106,30 @@ python3 webpanel.py
 
 ## مدیریت سرور
 
-موقع نصب، دستور **`v2shop`** روی سرور نصب می‌شود (`/usr/local/bin/v2shop`). هر وقت خواستید منوی مدیریت را باز کنید، فقط بنویسید:
+موقع نصب، دستور **`nexusshop`** روی سرور نصب می‌شود (`/usr/local/bin/nexusshop`). هر وقت خواستید منوی مدیریت را باز کنید، فقط بنویسید:
 
 ```bash
-v2shop
+nexusshop
 ```
 
 یا هر بخش را مستقیم اجرا کنید:
 
 ```bash
-v2shop update      # آپدیت
-v2shop restart     # ری‌استارت
-v2shop status      # وضعیت
-v2shop logs        # لاگ‌ها (v2shop logs 200 یا v2shop logs -f)
-v2shop backup      # بکاپ
-v2shop webpanel    # تنظیمات وب‌پنل
-v2shop uninstall   # حذف ربات (دستور v2shop هم حذف می‌شود)
+nexusshop update      # آپدیت
+nexusshop restart     # ری‌استارت
+nexusshop status      # وضعیت
+nexusshop logs        # لاگ‌ها (nexusshop logs 200 یا nexusshop logs -f)
+nexusshop backup      # بکاپ
+nexusshop webpanel    # تنظیمات وب‌پنل
+nexusshop uninstall   # حذف ربات (دستور nexusshop هم حذف می‌شود)
 ```
 
-همچنین: `v2shop restore [فایل]`، `v2shop change` (تغییر توکن/ادمین)، `v2shop health`، `v2shop start`، `v2shop stop` و `v2shop --help`. اگر با کاربر عادی اجراش کنید، خودش با `sudo` ادامه می‌دهد. نصب‌های قدیمی با اولین `v2shop update` یا آپدیت از منو، این دستور را می‌گیرند.
+همچنین: `nexusshop restore [فایل]`، `nexusshop change` (تغییر توکن/ادمین)، `nexusshop health`، `nexusshop start`، `nexusshop stop` و `nexusshop --help`. اگر با کاربر عادی اجراش کنید، خودش با `sudo` ادامه می‌دهد. نصب‌های قدیمی با اولین `nexusshop update` یا آپدیت از منو، این دستور را می‌گیرند.
 
-- کد ربات: `/opt/v2shop` (مالک root؛ سرویس فقط می‌خواند)
-- دیتابیس و داده‌ها: `/var/lib/v2shop` (دسترسی `700`، فقط کاربر سیستمی `v2shop`)
-- تنظیمات و توکن: `/etc/v2shop/v2shop.env` (دسترسی `600`، فقط root می‌خواند)
-- بکاپ‌ها: `/var/backups/v2shop` (دسترسی `700`؛ هر بکاپ `600` و کنارش فایل چک‌سام `.sha256`)
+- کد ربات: `/opt/nexusshop` (مالک root؛ سرویس فقط می‌خواند)
+- دیتابیس و داده‌ها: `/var/lib/nexusshop` (دسترسی `700`، فقط کاربر سیستمی `nexusshop`)
+- تنظیمات و توکن: `/etc/nexusshop/nexusshop.env` (دسترسی `600`، فقط root می‌خواند)
+- بکاپ‌ها: `/var/backups/nexusshop` (دسترسی `700`؛ هر بکاپ `600` و کنارش فایل چک‌سام `.sha256`)
 
 **آپدیت** (گزینه ۲): نسخه جدید اول جدا دانلود و بررسی می‌شود (کامل‌بودن فایل‌ها و سالم‌بودن کد)، قبل از جابه‌جایی بکاپ گرفته می‌شود، بعد کد عوض و ربات و وب‌پنل ری‌استارت و **بررسی سلامت** می‌شوند (سرویس بالا باشد، ری‌استارتِ پشت‌سرهم نکند و وب‌پنل جواب HTTP بدهد). اگر نسخه جدید سالم بالا نیاید، **بازگردانی خودکار** به نسخه قبلی انجام می‌شود و ربات با همان نسخه قبلی به کار ادامه می‌دهد. تنظیمات و دیتابیس در آپدیت دست نمی‌خورند.
 
@@ -141,7 +141,7 @@ v2shop uninstall   # حذف ربات (دستور v2shop هم حذف می‌شو�
 
 **روشن/خاموش** (گزینه ۹): ربات و وب‌پنل هر دو با هم روشن/خاموش می‌شوند. خاموش‌کردن موقتی است و بعد از ری‌استارت سرور خودکار روشن می‌شود؛ برای خاموشی دائمی وب‌پنل از گزینه ۱۰ و برای حذف کامل از گزینه ۳ استفاده کنید.
 
-**حذف** (گزینه ۳): سرویس‌ها، سایت nginx و پورت مستقیم وب‌پنل در فایروال حذف/بسته می‌شوند (پورت‌های ۸۰ و ۴۴۳ دست نمی‌خورند، چون ممکن است سایت دیگری رویشان باشد). حذف دیتابیس و تنظیمات جدا پرسیده می‌شود؛ بکاپ‌ها و کاربر سیستمی `v2shop` نگه داشته می‌شوند. نصب ناقص/خراب هم قابل حذف است.
+**حذف** (گزینه ۳): سرویس‌ها، سایت nginx و پورت مستقیم وب‌پنل در فایروال حذف/بسته می‌شوند (پورت‌های ۸۰ و ۴۴۳ دست نمی‌خورند، چون ممکن است سایت دیگری رویشان باشد). حذف دیتابیس و تنظیمات جدا پرسیده می‌شود؛ بکاپ‌ها و کاربر سیستمی `nexusshop` نگه داشته می‌شوند. نصب ناقص/خراب هم قابل حذف است.
 
 **تغییر توکن/ادمین** (گزینه ۷): فرمت توکن و ادمین بررسی و توکن با تلگرام تأیید می‌شود، بعد ربات ری‌استارت و سلامت آن چک می‌شود.
 
@@ -169,18 +169,3 @@ python3 bot.py
 ```bash
 python3 -m unittest discover -s tests -v
 ```
-
-
----
-
-## English summary
-
-V2Shop is a Telegram shop bot for selling VPN subscriptions backed by 3x-ui (Sanaei) panels. It delivers subscription links and QR codes automatically and supports ZarinPal, card-to-card, wallet and crypto payments, a Telegram mini-app store, referrals, discount codes, and a web admin panel.
-
-## Screenshots
-
-No screenshot images are committed yet. To add them, capture the bot shop flow, the mini-app store and the web admin panel with demo data only (no real customer, payment or server details), save them under `docs/screenshots/` (for example `docs/screenshots/bot-shop.png`, `docs/screenshots/mini-app.png` and `docs/screenshots/admin-panel.png`), and uncomment the lines below.
-
-<!-- ![V2Shop bot shop](docs/screenshots/bot-shop.png) -->
-<!-- ![V2Shop mini-app store](docs/screenshots/mini-app.png) -->
-<!-- ![V2Shop admin panel](docs/screenshots/admin-panel.png) -->

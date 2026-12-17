@@ -1,38 +1,38 @@
 #!/usr/bin/env bash
-# V2Shop installer / manager — Ubuntu & Debian (systemd)
+# NexusShop installer / manager — Ubuntu & Debian (systemd)
 # Menu: install, update (with rollback), remove, restart, status, backup,
 # restore, change token/admin, logs, start/stop, web panel (subdomain,
 # HTTPS, port, username, password), health check.
 set -euo pipefail
 
-APP_NAME="v2shop"
-APP_DIR="${V2SHOP_APP_DIR:-/opt/v2shop}"
-DATA_DIR="${V2SHOP_DATA_DIR:-/var/lib/v2shop}"
-ENV_DIR="${V2SHOP_ENV_DIR:-/etc/v2shop}"
-ENV_FILE="${V2SHOP_ENV_FILE:-$ENV_DIR/v2shop.env}"
-BACKUP_DIR="${V2SHOP_BACKUP_DIR:-/var/backups/v2shop}"
-SERVICE_FILE="${V2SHOP_SERVICE_FILE:-/etc/systemd/system/v2shop.service}"
-WEB_SERVICE_FILE="${V2SHOP_WEB_SERVICE_FILE:-/etc/systemd/system/v2shop-web.service}"
-CLI_BIN="${V2SHOP_CLI_BIN:-/usr/local/bin/v2shop}"
-SERVICE_USER="${V2SHOP_SERVICE_USER:-v2shop}"
+APP_NAME="nexusshop"
+APP_DIR="${NEXUSSHOP_APP_DIR:-/opt/nexusshop}"
+DATA_DIR="${NEXUSSHOP_DATA_DIR:-/var/lib/nexusshop}"
+ENV_DIR="${NEXUSSHOP_ENV_DIR:-/etc/nexusshop}"
+ENV_FILE="${NEXUSSHOP_ENV_FILE:-$ENV_DIR/nexusshop.env}"
+BACKUP_DIR="${NEXUSSHOP_BACKUP_DIR:-/var/backups/nexusshop}"
+SERVICE_FILE="${NEXUSSHOP_SERVICE_FILE:-/etc/systemd/system/nexusshop.service}"
+WEB_SERVICE_FILE="${NEXUSSHOP_WEB_SERVICE_FILE:-/etc/systemd/system/nexusshop-web.service}"
+CLI_BIN="${NEXUSSHOP_CLI_BIN:-/usr/local/bin/nexusshop}"
+SERVICE_USER="${NEXUSSHOP_SERVICE_USER:-nexusshop}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo "$PWD")"
-REPO_URL="${V2SHOP_REPO:-}"
-NGINX_AVAILABLE_DIR="${V2SHOP_NGINX_AVAILABLE_DIR:-/etc/nginx/sites-available}"
-NGINX_ENABLED_DIR="${V2SHOP_NGINX_ENABLED_DIR:-/etc/nginx/sites-enabled}"
-NGINX_CONF_DIR="${V2SHOP_NGINX_CONF_DIR:-/etc/nginx/conf.d}"
-NGINX_SITE_NAME="v2shop.conf"
-HEALTH_TIMEOUT="${V2SHOP_HEALTH_TIMEOUT:-20}"
-HEALTH_SETTLE="${V2SHOP_HEALTH_SETTLE:-2}"
+REPO_URL="${NEXUSSHOP_REPO:-}"
+NGINX_AVAILABLE_DIR="${NEXUSSHOP_NGINX_AVAILABLE_DIR:-/etc/nginx/sites-available}"
+NGINX_ENABLED_DIR="${NEXUSSHOP_NGINX_ENABLED_DIR:-/etc/nginx/sites-enabled}"
+NGINX_CONF_DIR="${NEXUSSHOP_NGINX_CONF_DIR:-/etc/nginx/conf.d}"
+NGINX_SITE_NAME="nexusshop.conf"
+HEALTH_TIMEOUT="${NEXUSSHOP_HEALTH_TIMEOUT:-20}"
+HEALTH_SETTLE="${NEXUSSHOP_HEALTH_SETTLE:-2}"
 LAST_BACKUP_FILE=""
 FETCH_TMP=""
 CLI_OK=0
-LOCK_FILE="${V2SHOP_LOCK_FILE:-/run/lock/v2shop-manager.lock}"
+LOCK_FILE="${NEXUSSHOP_LOCK_FILE:-/run/lock/nexusshop-manager.lock}"
 # Test-only escape hatch: the unit tests use a fake layout under /tmp,
 # which validate_layout otherwise rejects (PrivateTmp/ProtectHome in the
 # units would hide a real install placed there).
-ALLOW_TMP_LAYOUT="${V2SHOP_ALLOW_TMP_LAYOUT:-0}"
+ALLOW_TMP_LAYOUT="${NEXUSSHOP_ALLOW_TMP_LAYOUT:-0}"
 # Mount-namespace sandbox for the units: auto (probe), on, or off.
-SANDBOX_MODE="${V2SHOP_SANDBOX:-auto}"
+SANDBOX_MODE="${NEXUSSHOP_SANDBOX:-auto}"
 SANDBOX_OK=""
 SANDBOX_WARNED=0
 # Filled by the wizard / change flows; consumed by apply_webpanel_network.
@@ -139,8 +139,8 @@ validate_layout() {
     done
   fi
   case "$CLI_BIN" in
-    /*/v2shop) ;;
-    *) err "مسیر دستور v2shop باید مطلق و به v2shop ختم شود: '$CLI_BIN'"; return 1;;
+    /*/nexusshop) ;;
+    *) err "مسیر دستور nexusshop باید مطلق و به nexusshop ختم شود: '$CLI_BIN'"; return 1;;
   esac
   case "$ENV_FILE" in
     "$ENV_DIR"/*) ;;
@@ -161,16 +161,16 @@ validate_layout() {
 # swap code or data under the other. Held on fd 9 for the process (or
 # menu-action subshell) lifetime; read-only commands skip it.
 acquire_lock() {
-  [ -n "${V2SHOP_LOCK_HELD:-}" ] && return 0
+  [ -n "${NEXUSSHOP_LOCK_HELD:-}" ] && return 0
   command -v flock >/dev/null 2>&1 || return 0
   mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || return 0
   exec 9>"$LOCK_FILE" || return 0
   if ! flock -n 9; then
-    err "یک عملیات مدیریت V2Shop دیگر در حال اجراست؛ صبر کنید و دوباره تلاش کنید."
+    err "یک عملیات مدیریت NexusShop دیگر در حال اجراست؛ صبر کنید و دوباره تلاش کنید."
     return 1
   fi
-  V2SHOP_LOCK_HELD=1
-  export V2SHOP_LOCK_HELD
+  NEXUSSHOP_LOCK_HELD=1
+  export NEXUSSHOP_LOCK_HELD
 }
 run_action() {
   acquire_lock || return 1
@@ -178,7 +178,7 @@ run_action() {
 }
 check_systemd() {
   if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
-    err "systemd پیدا نشد؛ V2Shop به سرور اوبونتو/دبیان با systemd نیاز دارد."
+    err "systemd پیدا نشد؛ NexusShop به سرور اوبونتو/دبیان با systemd نیاز دارد."
     return 1
   fi
 }
@@ -192,10 +192,10 @@ set_env() {
   esac
   mkdir -p "$ENV_DIR"; chmod 700 "$ENV_DIR" 2>/dev/null || true
   touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
-  V2SHOP_SETENV_VALUE="$value" python3 - "$ENV_FILE" "$key" <<'PY'
+  NEXUSSHOP_SETENV_VALUE="$value" python3 - "$ENV_FILE" "$key" <<'PY'
 import os, pathlib, sys, tempfile
 path, key = pathlib.Path(sys.argv[1]), sys.argv[2]
-value = os.environ["V2SHOP_SETENV_VALUE"]
+value = os.environ["NEXUSSHOP_SETENV_VALUE"]
 # systemd's EnvironmentFile parser trims unquoted values and treats a
 # leading quote as quoting; quote values that need it (shop names with
 # spaces/quotes) so the service sees exactly what was typed. Plain
@@ -212,7 +212,7 @@ for line in lines:
         out.append(line)
 if not done:
     out.append(f"{key}={value}")
-fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".v2shop-env-")
+fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".nexusshop-env-")
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write("\n".join(out) + "\n")
@@ -348,30 +348,30 @@ fix_permissions() {
   find "$ENV_DIR" -type d -exec chmod 700 {} + 2>/dev/null || true
   find "$ENV_DIR" -type f -exec chmod 600 {} + 2>/dev/null || true
   [ -f "$ENV_FILE" ] && chmod 600 "$ENV_FILE"
-  chmod 600 "$BACKUP_DIR"/v2shop-backup-*.tar.gz \
-            "$BACKUP_DIR"/v2shop-backup-*.tar.gz.sha256 2>/dev/null || true
+  chmod 600 "$BACKUP_DIR"/nexusshop-backup-*.tar.gz \
+            "$BACKUP_DIR"/nexusshop-backup-*.tar.gz.sha256 2>/dev/null || true
   [ -f "$SERVICE_FILE" ] && chmod 644 "$SERVICE_FILE"
   [ -f "$WEB_SERVICE_FILE" ] && chmod 644 "$WEB_SERVICE_FILE"
   return 0
 }
 
 # ---------------------------------------------------------------- CLI command
-# Typing `v2shop` on the server opens this management menu; subcommands
-# (v2shop update|restart|status|logs|backup|webpanel|uninstall|...) run
+# Typing `nexusshop` on the server opens this management menu; subcommands
+# (nexusshop update|restart|status|logs|backup|webpanel|uninstall|...) run
 # the matching action directly. The wrapper carries a marker line so
 # uninstall only ever removes our own file, never a foreign program
 # that happens to share the name.
-CLI_MARKER="# V2Shop management command (installed by V2Shop install.sh)"
+CLI_MARKER="# NexusShop management command (installed by NexusShop install.sh)"
 install_cli_command() {
   local dir="" tmp=""
   dir="$(dirname "$CLI_BIN")"
   mkdir -p "$dir" || return 1
   if [ -e "$CLI_BIN" ] && [ ! -L "$CLI_BIN" ] \
       && ! grep -qF "$CLI_MARKER" "$CLI_BIN" 2>/dev/null; then
-    err "فایل $CLI_BIN از قبل هست و مال V2Shop نیست؛ دستش نزدم. برای مدیریت: sudo bash $APP_DIR/install.sh"
+    err "فایل $CLI_BIN از قبل هست و مال NexusShop نیست؛ دستش نزدم. برای مدیریت: sudo bash $APP_DIR/install.sh"
     return 1
   fi
-  tmp="$dir/.v2shop-cli.$$"
+  tmp="$dir/.nexusshop-cli.$$"
   {
     printf '#!/usr/bin/env bash\n'
     printf '%s\n' "$CLI_MARKER"
@@ -387,7 +387,7 @@ install_cli_command() {
 remove_cli_command() {
   if [ -f "$CLI_BIN" ] && grep -qF "$CLI_MARKER" "$CLI_BIN" 2>/dev/null; then
     rm -f "$CLI_BIN"
-    say "🗑 دستور v2shop از $CLI_BIN حذف شد."
+    say "🗑 دستور nexusshop از $CLI_BIN حذف شد."
   elif [ -L "$CLI_BIN" ] && [ "$(readlink "$CLI_BIN" 2>/dev/null)" = "$APP_DIR/install.sh" ]; then
     rm -f "$CLI_BIN"
   fi
@@ -408,7 +408,7 @@ detect_os() {
     ubuntu:*)
       say "⚠️ اوبونتو $version تست نشده؛ نسخه‌های تست‌شده 20.04 و 22.04 و 24.04 هستند. ادامه می‌دهم…";;
     "") say "⚠️ سیستم‌عامل مشخص نشد؛ ادامه می‌دهم…";;
-    *) say "⚠️ $id $version تست نشده؛ V2Shop برای اوبونتو/دبیان بهینه شده. ادامه می‌دهم…";;
+    *) say "⚠️ $id $version تست نشده؛ NexusShop برای اوبونتو/دبیان بهینه شده. ادامه می‌دهم…";;
   esac
 }
 apt_install() {
@@ -485,28 +485,28 @@ fetch_source() {
     echo "$SCRIPT_DIR"; return 0
   fi
   if [ -z "$REPO_URL" ]; then
-    read -r -p "آدرس گیت‌هاب V2Shop / GitHub repo URL: " REPO_URL || true
+    read -r -p "آدرس گیت‌هاب NexusShop / GitHub repo URL: " REPO_URL || true
   fi
   case "$REPO_URL" in
     https://*|git@*|ssh://*|/*|./*|../*) ;;
     *) err "آدرس ریپو معتبر نیست: $REPO_URL"; return 1;;
   esac
   FETCH_TMP="$(mktemp -d)"
-  : > "$FETCH_TMP/.v2shop-fetch"
-  if ! git_noninteractive clone --depth 1 -- "$REPO_URL" "$FETCH_TMP/V2Shop" >&2; then
+  : > "$FETCH_TMP/.nexusshop-fetch"
+  if ! git_noninteractive clone --depth 1 -- "$REPO_URL" "$FETCH_TMP/NexusShop" >&2; then
     rm -rf "$FETCH_TMP"; FETCH_TMP=""
     err "دانلود از گیت‌هاب ناموفق بود: $REPO_URL"
     return 1
   fi
-  echo "$FETCH_TMP/V2Shop"
+  echo "$FETCH_TMP/NexusShop"
 }
 cleanup_fetch_tmp() {
   # cleanup_fetch_tmp SRC — remove SRC's parent only when fetch_source
-  # created it (marker present); a user's own ~/V2Shop clone is safe.
+  # created it (marker present); a user's own ~/NexusShop clone is safe.
   local src="${1:-}" parent=""
   [ -n "$src" ] || return 0
   parent="$(dirname "$src")"
-  if [ "$(basename "$src")" = "V2Shop" ] && [ -f "$parent/.v2shop-fetch" ]; then
+  if [ "$(basename "$src")" = "NexusShop" ] && [ -f "$parent/.nexusshop-fetch" ]; then
     rm -rf "$parent"
   fi
   FETCH_TMP=""
@@ -547,7 +547,7 @@ copy_app() {
   # The .service/README/.env.example copies are reference material in
   # APP_DIR (the live units are generated by write_service).
   for f in bot.py webpanel.py plans.example.json banner.jpg install.sh \
-           v2shop.service v2shop-web.service README.md .env.example \
+           nexusshop.service nexusshop-web.service README.md .env.example \
            requirements.txt; do
     [ -f "$src/$f" ] || continue
     tmp="$APP_DIR/.$f.new.$$"
@@ -599,7 +599,7 @@ sandbox_supported() {
   command -v systemd-run >/dev/null 2>&1 || return 1
   mkdir -p "$DATA_DIR" 2>/dev/null || true
   if systemd-run --quiet --wait --collect \
-       --unit="v2shop-sandbox-probe-$$" \
+       --unit="nexusshop-sandbox-probe-$$" \
        -p PrivateTmp=true -p PrivateDevices=true \
        -p ProtectSystem=strict -p ProtectHome=true \
        -p "ReadWritePaths=$DATA_DIR" \
@@ -631,7 +631,7 @@ write_service() {
   tmp="$SERVICE_FILE.new.$$"
   cat > "$tmp" <<EOF
 [Unit]
-Description=V2Shop Telegram VPN sales bot
+Description=NexusShop Telegram VPN sales bot
 After=network-online.target
 Wants=network-online.target
 
@@ -665,8 +665,8 @@ write_web_service() {
   tmp="$WEB_SERVICE_FILE.new.$$"
   cat > "$tmp" <<EOF
 [Unit]
-Description=V2Shop web admin panel
-After=network-online.target v2shop.service
+Description=NexusShop web admin panel
+After=network-online.target nexusshop.service
 Wants=network-online.target
 
 [Service]
@@ -736,12 +736,12 @@ health_check_all() {
   local failed=0 checked=0 port=""
   if [ -f "$SERVICE_FILE" ]; then
     checked=1
-    health_check_unit v2shop || failed=1
+    health_check_unit nexusshop || failed=1
   fi
   if [ -f "$WEB_SERVICE_FILE" ]; then
     checked=1
     port="$(get_env WEBPANEL_PORT)"; port="${port:-8765}"
-    health_check_unit v2shop-web "$port" || failed=1
+    health_check_unit nexusshop-web "$port" || failed=1
   fi
   if [ "$checked" -eq 0 ]; then
     err "هیچ سرویسی نصب نیست."
@@ -827,7 +827,7 @@ print_webpanel_access() {
 render_nginx_site() {
   # render_nginx_site DOMAIN PORT
   cat <<EOF
-# V2Shop web panel — managed by install.sh
+# NexusShop web panel — managed by install.sh
 server {
     listen 80;
     listen [::]:80;
@@ -928,7 +928,7 @@ remove_nginx_site() {
         "$NGINX_CONF_DIR/$NGINX_SITE_NAME".bak.* 2>/dev/null || true
   if command -v nginx >/dev/null 2>&1; then
     reload_nginx >/dev/null 2>&1 \
-      || say "⚠️ سایت V2Shop از nginx حذف شد ولی reload nginx ناموفق بود (تنظیمات دیگری خطا دارد؟)."
+      || say "⚠️ سایت NexusShop از nginx حذف شد ولی reload nginx ناموفق بود (تنظیمات دیگری خطا دارد؟)."
   fi
   return 0
 }
@@ -1114,9 +1114,9 @@ webpanel_wizard() {
 }
 disable_webpanel_service() {
   # Stop/remove the web unit + nginx site; settings stay for re-enable.
-  systemctl stop v2shop-web 2>/dev/null || true
-  systemctl disable v2shop-web 2>/dev/null || true
-  systemctl reset-failed v2shop-web 2>/dev/null || true
+  systemctl stop nexusshop-web 2>/dev/null || true
+  systemctl disable nexusshop-web 2>/dev/null || true
+  systemctl reset-failed nexusshop-web 2>/dev/null || true
   rm -f "$WEB_SERVICE_FILE"
   systemctl daemon-reload 2>/dev/null || true
   remove_nginx_site
@@ -1137,8 +1137,8 @@ apply_webpanel_network() {
   port="$(get_env WEBPANEL_PORT)"; port="${port:-8765}"
   [ -n "$(get_env WEBPANEL_USERNAME)" ] || set_env WEBPANEL_USERNAME "admin"
   write_web_service
-  systemctl enable v2shop-web >/dev/null 2>&1 \
-    || err "فعال‌سازی خودکار وب‌پنل هنگام بوت ناموفق بود (systemctl enable v2shop-web)."
+  systemctl enable nexusshop-web >/dev/null 2>&1 \
+    || err "فعال‌سازی خودکار وب‌پنل هنگام بوت ناموفق بود (systemctl enable nexusshop-web)."
   if [ -n "$domain" ] && install_nginx_certbot; then
     if [ "$(get_env WEBPANEL_HTTPS)" = "1" ] && ! https_site_valid; then
       # Stale flag from another server / deleted cert: tell the truth
@@ -1148,7 +1148,7 @@ apply_webpanel_network() {
       set_env WEBPANEL_COOKIE_SECURE "0"
     fi
     set_env WEBPANEL_HOST "127.0.0.1"
-    systemctl restart v2shop-web || true
+    systemctl restart nexusshop-web || true
     open_firewall 80 443
     if write_nginx_site "$domain" "$port"; then
       if [ "$(get_env WEBPANEL_HTTPS)" != "1" ] && [ "${2:-}" != "no-https" ]; then
@@ -1165,7 +1165,7 @@ apply_webpanel_network() {
       set_env WEBPANEL_HOST "0.0.0.0"
       set_env WEBPANEL_HTTPS "0"
       set_env WEBPANEL_COOKIE_SECURE "0"
-      systemctl restart v2shop-web || true
+      systemctl restart nexusshop-web || true
       open_firewall "$port"
     fi
   else
@@ -1176,7 +1176,7 @@ apply_webpanel_network() {
     set_env WEBPANEL_HTTPS "0"
     set_env WEBPANEL_COOKIE_SECURE "0"
     remove_nginx_site
-    systemctl restart v2shop-web || true
+    systemctl restart nexusshop-web || true
     open_firewall "$port"
     if [ -n "$WEBPANEL_OLD_PORT" ] && [ "$WEBPANEL_OLD_PORT" != "$port" ]; then
       close_firewall "$WEBPANEL_OLD_PORT"
@@ -1194,8 +1194,8 @@ apply_webpanel_network() {
   # environment at startup (Mini App button, online payment): without
   # a restart it keeps the old values until someone restarts it.
   # Only when it is currently running — never start a stopped bot.
-  if [ -f "$SERVICE_FILE" ] && systemctl is-active --quiet v2shop 2>/dev/null; then
-    systemctl restart v2shop \
+  if [ -f "$SERVICE_FILE" ] && systemctl is-active --quiet nexusshop 2>/dev/null; then
+    systemctl restart nexusshop \
       || err "ری‌استارت ربات برای اعمال تنظیمات وب‌پنل/مینی‌اپ ناموفق بود."
   fi
   print_webpanel_access
@@ -1256,8 +1256,8 @@ for m in members:
         print(f"special mode bits in archive: {m.name}", file=sys.stderr)
         raise SystemExit(1)
     names.append("/".join(parts))
-if not any(n.endswith("bot.db") or n.endswith("v2shop.env") for n in names):
-    print("no bot.db or v2shop.env in archive", file=sys.stderr)
+if not any(n.endswith("bot.db") or n.endswith("nexusshop.env") for n in names):
+    print("no bot.db or nexusshop.env in archive", file=sys.stderr)
     raise SystemExit(1)
 PY
 }
@@ -1273,16 +1273,16 @@ do_backup() {
   fi
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
   stamp="$(date +%Y%m%d-%H%M%S)"
-  file="$BACKUP_DIR/v2shop-backup-$stamp.tar.gz"
+  file="$BACKUP_DIR/nexusshop-backup-$stamp.tar.gz"
   while [ -e "$file" ]; do
-    n=$((n + 1)); file="$BACKUP_DIR/v2shop-backup-$stamp-$n.tar.gz"
+    n=$((n + 1)); file="$BACKUP_DIR/nexusshop-backup-$stamp-$n.tar.gz"
   done
   # Staging holds the DB + token: keep it in the private
   # backup dir (700), not /tmp, in case we are interrupted.
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  staging="$(mktemp -d "$BACKUP_DIR/.v2shop-staging.XXXXXX")"
-  # Mirror the absolute layout inside the archive (var/lib/v2shop/...,
-  # etc/v2shop/...) so restore knows where everything belongs.
+  staging="$(mktemp -d "$BACKUP_DIR/.nexusshop-staging.XXXXXX")"
+  # Mirror the absolute layout inside the archive (var/lib/nexusshop/...,
+  # etc/nexusshop/...) so restore knows where everything belongs.
   if [ -d "$DATA_DIR" ]; then
     mkdir -p "$staging$DATA_DIR"
     cp -a "$DATA_DIR"/. "$staging$DATA_DIR"/ 2>/dev/null || true
@@ -1363,15 +1363,15 @@ PYEOF
     say "⚠️ بکاپ بزرگ‌تر از سقف ارسال ربات تلگرام (۵۰ مگابایت) است؛ فقط روی سرور ماند: $file"
     return 0
   fi
-  if V2SHOP_TG_TOKEN="$token" python3 - "$admin_id" "$file" <<'PYEOF'
+  if NEXUSSHOP_TG_TOKEN="$token" python3 - "$admin_id" "$file" <<'PYEOF'
 import json, os, secrets, sys, urllib.request
 from pathlib import Path
-token = os.environ["V2SHOP_TG_TOKEN"]
+token = os.environ["NEXUSSHOP_TG_TOKEN"]
 chat_id, path = sys.argv[1], Path(sys.argv[2])
-boundary = "----v2shop" + secrets.token_hex(8)
+boundary = "----nexusshop" + secrets.token_hex(8)
 body = b""
 for name, value in [("chat_id", chat_id),
-                    ("caption", f"💾 بکاپ V2Shop — {path.name}")]:
+                    ("caption", f"💾 بکاپ NexusShop — {path.name}")]:
     body += (f"--{boundary}\r\nContent-Disposition: form-data; "
              f'name="{name}"\r\n\r\n{value}\r\n').encode()
 body += (f"--{boundary}\r\nContent-Disposition: form-data; "
@@ -1406,7 +1406,7 @@ do_restore() {
     local -a backups=()
     local b=""
     while IFS= read -r b; do backups+=("$b"); done \
-      < <(ls -t "$BACKUP_DIR"/v2shop-backup-*.tar.gz 2>/dev/null || true)
+      < <(ls -t "$BACKUP_DIR"/nexusshop-backup-*.tar.gz 2>/dev/null || true)
     if [ "${#backups[@]}" -eq 0 ]; then
       err "بکاپی در $BACKUP_DIR پیدا نشد."
       read -r -p "مسیر فایل بکاپ / Backup file path: " file
@@ -1442,7 +1442,7 @@ do_restore() {
   # Staging holds the DB + token: keep it in the private
   # backup dir (700), not /tmp, in case we are interrupted.
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  staging="$(mktemp -d "$BACKUP_DIR/.v2shop-staging.XXXXXX")"
+  staging="$(mktemp -d "$BACKUP_DIR/.nexusshop-staging.XXXXXX")"
   if ! python3 - "$file" "$staging" <<'PY'
 import sys, tarfile
 tf = tarfile.open(sys.argv[1], "r:*")
@@ -1459,14 +1459,14 @@ PY
   # Locate data/env inside the archive: current layout, the default
   # layout (backups from another server), or a flat archive.
   local cand=""
-  for cand in "$staging$DATA_DIR" "$staging/var/lib/v2shop" "$staging/data"; do
+  for cand in "$staging$DATA_DIR" "$staging/var/lib/nexusshop" "$staging/data"; do
     if [ -f "$cand/bot.db" ] || [ -f "$cand/admins.json" ]; then src_data="$cand"; break; fi
   done
-  for cand in "$staging$ENV_DIR" "$staging/etc/v2shop" "$staging/etc"; do
-    if [ -f "$cand/v2shop.env" ]; then src_env="$cand"; break; fi
+  for cand in "$staging$ENV_DIR" "$staging/etc/nexusshop" "$staging/etc"; do
+    if [ -f "$cand/nexusshop.env" ]; then src_env="$cand"; break; fi
   done
   if [ -z "$src_data" ] && [ -f "$staging/bot.db" ]; then src_data="$staging"; fi
-  if [ -z "$src_env" ] && [ -f "$staging/v2shop.env" ]; then src_env="$staging"; fi
+  if [ -z "$src_env" ] && [ -f "$staging/nexusshop.env" ]; then src_env="$staging"; fi
   if [ -z "$src_data" ] && [ -z "$src_env" ]; then
     rm -rf "$staging"
     err "داخل بکاپ نه دیتابیس پیدا شد نه تنظیمات؛ بازیابی متوقف شد."
@@ -1482,7 +1482,7 @@ PY
     pre_backup="$LAST_BACKUP_FILE"
   fi
   ensure_service_user || { rm -rf "$staging"; return 1; }
-  systemctl stop v2shop v2shop-web 2>/dev/null || true
+  systemctl stop nexusshop nexusshop-web 2>/dev/null || true
   # Swap directories, keeping the old ones aside until health passes.
   if [ -n "$src_data" ]; then
     trash_data="$DATA_DIR.pre-restore.$$"
@@ -1505,7 +1505,7 @@ PY
     mkdir -p "$(dirname "$ENV_DIR")"
     if [ "$src_env" = "$staging" ]; then
       mkdir -p "$ENV_DIR"
-      cp -a "$src_env/v2shop.env" "$ENV_DIR/"
+      cp -a "$src_env/nexusshop.env" "$ENV_DIR/"
     else
       mv "$src_env" "$ENV_DIR"
     fi
@@ -1527,9 +1527,9 @@ PY
     return 0
   fi
   write_service
-  systemctl enable v2shop >/dev/null 2>&1 \
-    || err "فعال‌سازی خودکار ربات هنگام بوت ناموفق بود (systemctl enable v2shop)."
-  systemctl restart v2shop || true
+  systemctl enable nexusshop >/dev/null 2>&1 \
+    || err "فعال‌سازی خودکار ربات هنگام بوت ناموفق بود (systemctl enable nexusshop)."
+  systemctl restart nexusshop || true
   if webpanel_configured; then
     apply_webpanel_network "" no-https
   elif [ -f "$WEB_SERVICE_FILE" ]; then
@@ -1544,7 +1544,7 @@ PY
     return 0
   fi
   err "بعد از بازیابی ربات سالم بالا نیامد؛ وضعیت قبلی برگردانده می‌شود…"
-  systemctl stop v2shop v2shop-web 2>/dev/null || true
+  systemctl stop nexusshop nexusshop-web 2>/dev/null || true
   if [ -n "$trash_data" ] && [ -d "$trash_data" ]; then
     rm -rf "$DATA_DIR"; mv "$trash_data" "$DATA_DIR"
   fi
@@ -1553,7 +1553,7 @@ PY
   fi
   fix_permissions
   write_service
-  systemctl restart v2shop || true
+  systemctl restart nexusshop || true
   if webpanel_configured; then apply_webpanel_network "" no-https; fi
   if health_check_all; then
     err "بازیابی ناموفق بود ولی وضعیت قبلی سالم برگشت."
@@ -1566,9 +1566,9 @@ PY
 # ---------------------------------------------------------------- token/admin
 validate_token() {
   # Prints bot username on success. Token via environment, never argv.
-  V2SHOP_TG_TOKEN="$1" python3 - <<'PY'
+  NEXUSSHOP_TG_TOKEN="$1" python3 - <<'PY'
 import json, os, sys, urllib.request
-token = os.environ["V2SHOP_TG_TOKEN"]
+token = os.environ["NEXUSSHOP_TG_TOKEN"]
 try:
     with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getMe", timeout=20) as r:
         data = json.loads(r.read().decode())
@@ -1623,7 +1623,7 @@ ask_token_admin() {
   token="${pair%%$'\t'*}"; bot_user="${pair##*$'\t'}"
   admin="$(ask_admin)"
   read_input shop "اسم فروشگاه / Shop name [$(get_env SHOP_NAME)]: " || return 1
-  shop="${shop:-$(get_env SHOP_NAME)}"; shop="${shop:-V2Shop}"
+  shop="${shop:-$(get_env SHOP_NAME)}"; shop="${shop:-NexusShop}"
   mkdir -p "$ENV_DIR" "$DATA_DIR"
   touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
   set_env BOT_TOKEN "$token"
@@ -1641,7 +1641,7 @@ do_install() {
   validate_layout || return 1
   check_systemd || return 1
   if installed; then
-    say "V2Shop قبلاً نصب شده است. برای به‌روزرسانی گزینه ۲ را بزنید."
+    say "NexusShop قبلاً نصب شده است. برای به‌روزرسانی گزینه ۲ را بزنید."
     confirm "نصب دوباره (تنظیمات و دیتابیس حفظ می‌شود)؟ / Reinstall?" || return 0
   fi
   install_packages || return 1
@@ -1663,10 +1663,10 @@ do_install() {
   fix_permissions
   install_cli_command || true
   write_service
-  systemctl enable v2shop >/dev/null 2>&1 \
-    || { err "فعال‌سازی سرویس ربات ناموفق بود (systemctl enable v2shop)."; return 1; }
+  systemctl enable nexusshop >/dev/null 2>&1 \
+    || { err "فعال‌سازی سرویس ربات ناموفق بود (systemctl enable nexusshop)."; return 1; }
   setup_webpanel
-  systemctl restart v2shop
+  systemctl restart nexusshop
   fix_permissions
   if ! health_check_all; then
     err "نصب انجام شد ولی ربات سالم بالا نیامد؛ لاگ بالا را چک کنید (توکن/اینترنت). بعد از رفع مشکل گزینه ۴ (ری‌استارت) را بزنید."
@@ -1675,8 +1675,8 @@ do_install() {
   say ""
   say "✅ نصب تمام شد و ربات سالم است."
   if [ "$CLI_OK" = "1" ]; then
-    say "   از این به بعد هر وقت روی سرور بنویسید: v2shop"
-    say "   منوی مدیریت باز می‌شود (مثلاً: v2shop update ،v2shop status ،v2shop logs ،v2shop backup ،v2shop webpanel)."
+    say "   از این به بعد هر وقت روی سرور بنویسید: nexusshop"
+    say "   منوی مدیریت باز می‌شود (مثلاً: nexusshop update ،nexusshop status ،nexusshop logs ،nexusshop backup ،nexusshop webpanel)."
   else
     say "   برای مدیریت: sudo bash $APP_DIR/install.sh"
   fi
@@ -1689,7 +1689,7 @@ snapshot_app() {
   local dest="$1" f=""
   mkdir -p "$dest"
   for f in bot.py webpanel.py plans.example.json banner.jpg install.sh \
-           v2shop.service v2shop-web.service; do
+           nexusshop.service nexusshop-web.service; do
     [ -f "$APP_DIR/$f" ] && cp -f "$APP_DIR/$f" "$dest/$f"
   done
   [ -d "$APP_DIR/vendor" ] && cp -r "$APP_DIR/vendor" "$dest/vendor"
@@ -1698,7 +1698,7 @@ snapshot_app() {
 restore_app_snapshot() {
   local src="$1" f="" tmp=""
   for f in bot.py webpanel.py plans.example.json banner.jpg install.sh \
-           v2shop.service v2shop-web.service; do
+           nexusshop.service nexusshop-web.service; do
     if [ -f "$src/$f" ]; then
       tmp="$APP_DIR/.$f.rollback.$$"
       cp -f "$src/$f" "$tmp"
@@ -1793,7 +1793,7 @@ do_update() {
       && cmp -s "$src/install.sh" "$APP_DIR/install.sh"; then
     rm -rf "$staging"; cleanup_fetch_tmp "$src"
     install_cli_command || true
-    say "✅ همین حالا آخرین نسخه نصب است؛ آپدیتی لازم نیست. مدیریت: v2shop"
+    say "✅ همین حالا آخرین نسخه نصب است؛ آپدیتی لازم نیست. مدیریت: nexusshop"
     return 0
   fi
   do_backup nosend || {
@@ -1816,7 +1816,7 @@ do_update() {
   fix_permissions
   install_cli_command || true
   write_service
-  systemctl restart v2shop || true
+  systemctl restart nexusshop || true
   apply_or_disable_web
   if health_check_all; then
     if [ -n "$git_ref" ]; then
@@ -1828,7 +1828,7 @@ do_update() {
       fix_permissions
     fi
     rm -rf "$staging"
-    say "✅ آپدیت شد و ربات سالم است. تنظیمات و دیتابیس حفظ شد. مدیریت: v2shop"
+    say "✅ آپدیت شد و ربات سالم است. تنظیمات و دیتابیس حفظ شد. مدیریت: nexusshop"
     return 0
   fi
   err "نسخه جدید سالم بالا نیامد؛ بازگردانی خودکار به نسخه قبلی…"
@@ -1838,7 +1838,7 @@ do_update() {
   fi
   fix_permissions
   write_service
-  systemctl restart v2shop || true
+  systemctl restart nexusshop || true
   apply_or_disable_web
   rm -rf "$staging"
   if health_check_all; then
@@ -1855,10 +1855,10 @@ do_remove() {
   validate_layout || return 1
   any_artifact || { err "نصبی پیدا نشد."; return 1; }
   local port=""; port="$(get_env WEBPANEL_PORT)"; port="${port:-8765}"
-  confirm "ربات و سرویس حذف شود؟ / Remove V2Shop?" || return 0
-  systemctl stop v2shop v2shop-web 2>/dev/null || true
-  systemctl disable v2shop v2shop-web 2>/dev/null || true
-  systemctl reset-failed v2shop v2shop-web 2>/dev/null || true
+  confirm "ربات و سرویس حذف شود؟ / Remove NexusShop?" || return 0
+  systemctl stop nexusshop nexusshop-web 2>/dev/null || true
+  systemctl disable nexusshop nexusshop-web 2>/dev/null || true
+  systemctl reset-failed nexusshop nexusshop-web 2>/dev/null || true
   remove_nginx_site
   remove_cli_command
   rm -f "$SERVICE_FILE" "$WEB_SERVICE_FILE"
@@ -1887,9 +1887,9 @@ do_restart() {
   installed || { err "هنوز نصب نشده است؛ اول گزینه ۱."; return 1; }
   ensure_service_user || return 1
   fix_permissions
-  systemctl restart v2shop || { err "ری‌استارت ربات ناموفق بود."; return 1; }
+  systemctl restart nexusshop || { err "ری‌استارت ربات ناموفق بود."; return 1; }
   if [ -f "$WEB_SERVICE_FILE" ]; then
-    systemctl restart v2shop-web || err "ری‌استارت وب‌پنل ناموفق بود."
+    systemctl restart nexusshop-web || err "ری‌استارت وب‌پنل ناموفق بود."
   fi
   health_check_all && say "🔄 ری‌استارت شد و سالم است."
 }
@@ -1900,16 +1900,16 @@ do_start() {
   installed || { err "هنوز نصب نشده است؛ اول گزینه ۱."; return 1; }
   ensure_service_user || return 1
   fix_permissions
-  systemctl start v2shop || { err "روشن کردن ربات ناموفق بود."; return 1; }
-  [ -f "$WEB_SERVICE_FILE" ] && { systemctl start v2shop-web || true; }
+  systemctl start nexusshop || { err "روشن کردن ربات ناموفق بود."; return 1; }
+  [ -f "$WEB_SERVICE_FILE" ] && { systemctl start nexusshop-web || true; }
   health_check_all && say "▶️ روشن شد و سالم است."
 }
 do_stop() {
   need_root
-  # Only stop units we installed; never a foreign v2shop.service.
+  # Only stop units we installed; never a foreign nexusshop.service.
   local -a units=()
-  [ -f "$SERVICE_FILE" ] && units+=(v2shop)
-  [ -f "$WEB_SERVICE_FILE" ] && units+=(v2shop-web)
+  [ -f "$SERVICE_FILE" ] && units+=(nexusshop)
+  [ -f "$WEB_SERVICE_FILE" ] && units+=(nexusshop-web)
   if [ "${#units[@]}" -eq 0 ]; then
     err "سرویسی نصب نیست."
     return 1
@@ -1930,9 +1930,9 @@ do_start_stop() {
 }
 do_status() {
   local unit="" state="" enabled="" pid="" latest=""
-  for unit in v2shop v2shop-web; do
-    if { [ "$unit" = "v2shop" ] && [ -f "$SERVICE_FILE" ]; } \
-        || { [ "$unit" = "v2shop-web" ] && [ -f "$WEB_SERVICE_FILE" ]; }; then
+  for unit in nexusshop nexusshop-web; do
+    if { [ "$unit" = "nexusshop" ] && [ -f "$SERVICE_FILE" ]; } \
+        || { [ "$unit" = "nexusshop-web" ] && [ -f "$WEB_SERVICE_FILE" ]; }; then
       # is-active/is-enabled print the state AND exit nonzero when
       # inactive/disabled; `|| echo unknown` appended a second line.
       state="$(systemctl is-active "$unit" 2>/dev/null || true)"
@@ -1949,20 +1949,20 @@ do_status() {
   else
     say "🌐 وب‌پنل نصب نیست (گزینه ۱۰ منو)."
   fi
-  latest="$(ls -t "$BACKUP_DIR"/v2shop-backup-*.tar.gz 2>/dev/null | head -n 1 || true)"
+  latest="$(ls -t "$BACKUP_DIR"/nexusshop-backup-*.tar.gz 2>/dev/null | head -n 1 || true)"
   if [ -n "$latest" ]; then
     say "💾 آخرین بکاپ: $latest"
   else
     say "💾 هنوز بکاپی گرفته نشده (گزینه ۶ منو)."
   fi
-  say "🩺 برای بررسی کامل سلامت: v2shop health — منوی مدیریت: v2shop"
+  say "🩺 برای بررسی کامل سلامت: nexusshop health — منوی مدیریت: nexusshop"
 }
 do_logs() {
   # do_logs [LINES|-f]
   local arg="${1:-100}"
   local -a units=()
-  [ -f "$SERVICE_FILE" ] && units+=(-u v2shop)
-  [ -f "$WEB_SERVICE_FILE" ] && units+=(-u v2shop-web)
+  [ -f "$SERVICE_FILE" ] && units+=(-u nexusshop)
+  [ -f "$WEB_SERVICE_FILE" ] && units+=(-u nexusshop-web)
   if [ "${#units[@]}" -eq 0 ]; then
     err "سرویسی نصب نیست."
     return 1
@@ -2003,11 +2003,11 @@ do_change_token_admin() {
   fi
   fix_permissions
   if installed; then
-    systemctl restart v2shop || { err "ری‌استارت ربات ناموفق بود."; return 1; }
+    systemctl restart nexusshop || { err "ری‌استارت ربات ناموفق بود."; return 1; }
     # The web panel imports bot.py (token/admin) at startup too:
     # without a restart it keeps sending with the old token.
     if [ -f "$WEB_SERVICE_FILE" ]; then
-      systemctl restart v2shop-web || err "ری‌استارت وب‌پنل ناموفق بود."
+      systemctl restart nexusshop-web || err "ری‌استارت وب‌پنل ناموفق بود."
     fi
     health_check_all || {
       err "ذخیره شد ولی ربات سالم بالا نیامد؛ توکن/اینترنت را چک کنید."
@@ -2036,15 +2036,15 @@ do_webpanel() {
   case "$choice" in
     1) webpanel_wizard
        apply_webpanel_network "$WEBPANEL_EMAIL_INPUT"
-       health_check_unit v2shop-web "$(get_env WEBPANEL_PORT)" || true;;
+       health_check_unit nexusshop-web "$(get_env WEBPANEL_PORT)" || true;;
     2) local port=""; port="$(get_env WEBPANEL_PORT)"; port="${port:-8765}"
        disable_webpanel_service
        close_firewall "$port"
        say "⏹ وب‌پنل خاموش شد. (تنظیماتش نگه داشته شد؛ با گزینه ۱ دوباره روشن می‌شود.)";;
     3) ask_web_password
        if [ -f "$WEB_SERVICE_FILE" ]; then
-         systemctl restart v2shop-web || true
-         health_check_unit v2shop-web "$(get_env WEBPANEL_PORT)" || true
+         systemctl restart nexusshop-web || true
+         health_check_unit nexusshop-web "$(get_env WEBPANEL_PORT)" || true
        else
          say "ℹ️ وب‌پنل الان خاموش است؛ رمز جدید ذخیره شد و موقع روشن‌کردن اعمال می‌شود."
        fi
@@ -2055,7 +2055,7 @@ do_webpanel() {
        set_env WEBPANEL_PORT "$port"
        if webpanel_configured; then
          apply_webpanel_network "" no-https
-         health_check_unit v2shop-web "$port" || true
+         health_check_unit nexusshop-web "$port" || true
        else
          say "ℹ️ وب‌پنل نصب نیست؛ پورت ذخیره شد و موقع نصب اعمال می‌شود."
        fi
@@ -2089,7 +2089,7 @@ do_webpanel() {
        fi
        webpanel_configured || ask_web_password
        apply_webpanel_network "$email"
-       health_check_unit v2shop-web "$(get_env WEBPANEL_PORT)" || true
+       health_check_unit nexusshop-web "$(get_env WEBPANEL_PORT)" || true
        say "✅ دامنه وب‌پنل تنظیم شد.";;
     6) local user=""
        while true; do
@@ -2100,8 +2100,8 @@ do_webpanel() {
        done
        set_env WEBPANEL_USERNAME "$user"
        if [ -f "$WEB_SERVICE_FILE" ]; then
-         systemctl restart v2shop-web || true
-         health_check_unit v2shop-web "$(get_env WEBPANEL_PORT)" || true
+         systemctl restart nexusshop-web || true
+         health_check_unit nexusshop-web "$(get_env WEBPANEL_PORT)" || true
        fi
        say "✅ نام کاربری وب‌پنل: $user"; print_webpanel_access;;
     7) do_status;;
@@ -2121,7 +2121,7 @@ do_webpanel() {
          err "ایمیل معتبر نیست."; return 1
        fi
        apply_webpanel_network "$email"
-       health_check_unit v2shop-web "$(get_env WEBPANEL_PORT)" || true;;
+       health_check_unit nexusshop-web "$(get_env WEBPANEL_PORT)" || true;;
     *) err "انتخاب نامعتبر."; return 1;;
   esac
 }
@@ -2132,7 +2132,7 @@ menu() {
     cat <<'EOF'
 
 ==============================
-        V2Shop Manager
+      NexusShop Manager
 ==============================
   1) نصب ربات        Install
   2) آپدیت           Update
@@ -2191,7 +2191,7 @@ case "${1:-menu}" in
   start) do_start;;
   stop) do_stop;;
   -h|--help|help)
-    say "Usage: v2shop [menu|install|update|uninstall|restart|status|backup|restore [FILE]|change|logs [LINES|-f]|webpanel|health|start|stop]"
+    say "Usage: nexusshop [menu|install|update|uninstall|restart|status|backup|restore [FILE]|change|logs [LINES|-f]|webpanel|health|start|stop]"
     say "بدون دستور، منوی مدیریت باز می‌شود. / With no command, the management menu opens.";;
   *) err "دستور نامعتبر. --help را ببینید."; exit 1;;
 esac

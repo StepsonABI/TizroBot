@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V2Shop web admin panel (stdlib only).
+"""NexusShop web admin panel (stdlib only).
 
 Security model:
 - Login needs a username (WEBPANEL_USERNAME, default "admin") and a
@@ -291,7 +291,7 @@ NAV = [("/", "📊 داشبورد"), ("/customers", "👥 مشتری‌ها"), (
 # CSP (default-src 'none'), which silently skipped every delete/broadcast/
 # restore confirmation. Forms carry data-confirm instead and this single
 # nonce-authorized script binds them; respond() fills in the nonce.
-CSP_NONCE_PLACEHOLDER = "__V2SHOP_CSP_NONCE__"
+CSP_NONCE_PLACEHOLDER = "__NEXUSSHOP_CSP_NONCE__"
 CONFIRM_SCRIPT = f"""<script nonce="{CSP_NONCE_PLACEHOLDER}">
 document.querySelectorAll("form[data-confirm]").forEach(function (f) {{
   f.addEventListener("submit", function (e) {{
@@ -310,8 +310,8 @@ def page(title, body, path="/", flash="", error=False, session=None):
     return f"""<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" href="data:,">
-<title>{esc(title)} | V2Shop</title><style>{CSS}</style></head><body>
-<div class="layout"><aside><h1>🛡 V2Shop</h1>{nav}
+<title>{esc(title)} | NexusShop</title><style>{CSS}</style></head><body>
+<div class="layout"><aside><h1>🛡 NexusShop</h1>{nav}
 <form method="post" action="/logout" style="margin-top:18px">{logout_csrf}
 <button class="gray" style="width:100%">🚪 خروج</button></form></aside>
 <main>{flash_html}<h2>{esc(title)}</h2>{body}</main></div>
@@ -1213,7 +1213,7 @@ def public_plans_payload(conn):
             "price": price, "category": category[:100],
         })
     return {
-        "shop_name": str(bot.get_setting(conn, "shop_name") or "V2Shop")[:200],
+        "shop_name": str(bot.get_setting(conn, "shop_name") or "NexusShop")[:200],
         "maintenance": bot.get_setting(conn, "maintenance") == "1",
         "trial_enabled": bool(bot.setting_on(conn, "trial_enabled")),
         "wallet_enabled": bool(bot.setting_on(conn, "wallet_enabled")),
@@ -1268,7 +1268,7 @@ font-weight:bold}
 <div id="plans"><div class="empty">در حال بارگذاری پلن‌ها…</div></div>
 <div class="sub" id="links" style="margin-top:18px"></div>
 </div>
-<script nonce="__V2SHOP_CSP_NONCE__">
+<script nonce="__NEXUSSHOP_CSP_NONCE__">
 const CONFIG = __CONFIG_JSON__;
 let botUsername = CONFIG.bot_username || "";
 const tg = (window.Telegram && window.Telegram.WebApp) || null;
@@ -1741,7 +1741,7 @@ def make_backup_bytes(conn):
 
 
 def _validate_restore_db(path):
-    """Open an uploaded DB read-only and check it is a sane V2Shop backup."""
+    """Open an uploaded DB read-only and check it is a sane NexusShop backup."""
     with open(path, "rb") as fh:
         if fh.read(16) != b"SQLite format 3\x00":
             raise ValueError("فایل انتخاب‌شده دیتابیس SQLite معتبر نیست.")
@@ -1983,7 +1983,7 @@ def parse_multipart(body, content_type):
 
 # -------------------------------------------------------------------- server
 class Handler(BaseHTTPRequestHandler):
-    server_version = "V2Shop"
+    server_version = "NexusShop"
     sys_version = ""
     timeout = 300
 
@@ -2100,7 +2100,7 @@ class Handler(BaseHTTPRequestHandler):
             jar = cookies.SimpleCookie(self.headers.get("Cookie", ""))
         except Exception:
             return None, None
-        morsel = jar.get("v2shop_session")
+        morsel = jar.get("nexusshop_session")
         if not morsel:
             return None, None
         now = time.time()
@@ -2248,8 +2248,8 @@ class Handler(BaseHTTPRequestHandler):
         flash_html = f'<div class="flash{" err" if error else ""}">{esc(flash)}</div>' if flash else ""
         self.respond(f"""<!DOCTYPE html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ورود | V2Shop</title><style>{CSS}</style></head><body>
-<div class="login"><div class="panel"><h2>🛡 وب‌پنل V2Shop</h2>{flash_html}{body}
+<title>ورود | NexusShop</title><style>{CSS}</style></head><body>
+<div class="login"><div class="panel"><h2>🛡 وب‌پنل NexusShop</h2>{flash_html}{body}
 </div></div></body></html>""")
 
     def public_page(self, path, query):
@@ -2302,7 +2302,7 @@ class Handler(BaseHTTPRequestHandler):
                 "X-Frame-Options": None,
                 "Content-Security-Policy": (
                     "default-src 'none'; style-src 'unsafe-inline'; "
-                    "script-src 'nonce-__V2SHOP_CSP_NONCE__' https://telegram.org; "
+                    "script-src 'nonce-__NEXUSSHOP_CSP_NONCE__' https://telegram.org; "
                     "connect-src 'self'; img-src data:; base-uri 'none'; "
                     "form-action 'none'; frame-ancestors https://web.telegram.org "
                     "https://*.telegram.org"),
@@ -2358,7 +2358,7 @@ class Handler(BaseHTTPRequestHandler):
             secure = "; Secure" if self.is_https() else ""
             return self.respond("", 303, {
                 "Location": "/login",
-                "Set-Cookie": ("v2shop_session=; Path=/; Max-Age=0; HttpOnly; "
+                "Set-Cookie": ("nexusshop_session=; Path=/; Max-Age=0; HttpOnly; "
                                f"SameSite=Strict{secure}")})
         conn = bot.db()
         try:
@@ -2369,7 +2369,7 @@ class Handler(BaseHTTPRequestHandler):
                 log_event("info", f"backup downloaded by {self.client_ip()}")
                 return self.respond(data, headers={
                     "Content-Disposition":
-                        f'attachment; filename="v2shop-backup-{stamp}.db"',
+                        f'attachment; filename="nexusshop-backup-{stamp}.db"',
                 }, content_type="application/octet-stream")
             message, back = self.action(conn, path, form)
             log_event("info", f"action {path} by {self.client_ip()}")
@@ -2449,7 +2449,7 @@ class Handler(BaseHTTPRequestHandler):
             "/system",
             f"بکاپ بازگردانی شد ✅ بکاپ وضعیت قبلی: {pre_name}",
             headers={"Set-Cookie": (
-                f"v2shop_session={new_token}; Path=/; "
+                f"nexusshop_session={new_token}; Path=/; "
                 f"Max-Age={SESSION_TTL}; HttpOnly; SameSite=Strict{secure}")})
 
     @staticmethod
@@ -2500,7 +2500,7 @@ class Handler(BaseHTTPRequestHandler):
         secure = "; Secure" if self.is_https() else ""
         self.respond("", 303, {
             "Location": "/",
-            "Set-Cookie": (f"v2shop_session={token}; Path=/; Max-Age={SESSION_TTL}; "
+            "Set-Cookie": (f"nexusshop_session={token}; Path=/; Max-Age={SESSION_TTL}; "
                            f"HttpOnly; SameSite=Strict{secure}")})
 
     def action(self, conn, path, form):
@@ -2952,7 +2952,7 @@ class Handler(BaseHTTPRequestHandler):
             if not bot.get_setting(conn, "report_chat_id"):
                 raise ValueError("گروه گزارش متصل نیست.")
             bot.report_event(
-                conn, "🧪 گزارش تستی V2Shop — اتصال گروه گزارش سالم است ✅",
+                conn, "🧪 گزارش تستی NexusShop — اتصال گروه گزارش سالم است ✅",
                 category="daily")
             # report_event swallows Telegram failures, so do not claim
             # delivery; tell the admin where to look.
@@ -3113,7 +3113,7 @@ class Handler(BaseHTTPRequestHandler):
         return values
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="V2Shop web admin panel")
+    parser = argparse.ArgumentParser(description="NexusShop web admin panel")
     parser.add_argument("--hash-password", action="store_true",
                         help="prompt for a password and print its hash for the env file")
     parser.add_argument("--host", default=HOST)
@@ -3149,7 +3149,7 @@ def main(argv=None):
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     log_event("info", f"webpanel started on {args.host}:{args.port}")
-    print(f"V2Shop web panel: http://{args.host}:{args.port}")
+    print(f"NexusShop web panel: http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
