@@ -169,3 +169,18 @@ python3 bot.py
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+
+---
+
+## English summary
+
+V2Shop is a Telegram shop bot for selling VPN subscriptions backed by 3x-ui (Sanaei) panels. It delivers subscription links and QR codes automatically and supports ZarinPal, card-to-card, wallet and crypto payments, a Telegram mini-app store, referrals, discount codes, and a web admin panel.
+
+## Screenshots
+
+No screenshot images are committed yet. To add them, capture the bot shop flow, the mini-app store and the web admin panel with demo data only (no real customer, payment or server details), save them under `docs/screenshots/` (for example `docs/screenshots/bot-shop.png`, `docs/screenshots/mini-app.png` and `docs/screenshots/admin-panel.png`), and uncomment the lines below.
+
+<!-- ![V2Shop bot shop](docs/screenshots/bot-shop.png) -->
+<!-- ![V2Shop mini-app store](docs/screenshots/mini-app.png) -->
+<!-- ![V2Shop admin panel](docs/screenshots/admin-panel.png) -->
